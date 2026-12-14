@@ -1,0 +1,112 @@
+# sentinel-lite
+
+> Lean, zero-dependency SRE observability, cross-node SLO topology suppression, and guardrailed Tier 0/1/2 remediation for memory-constrained edge nodes (e.g., 987 MB RAM OpenWrt NAS on Python 3.10.7 + macOS workstations on Python 3.9.6).
+
+## Architecture
+
+`sentinel-lite` is intentionally scoped to **5 lean core modules** (`sentinel_core/`) plus a unified CLI (`sentinel.py`) using only the Python standard library.
+
+```mermaid
+flowchart LR
+    A["Edge Agent (Zero-dep, RingBuffer)"] -->|"POST /api/ingest"| CP["Control Plane (JSON API + /metrics)"]
+    CP --> DB["SQLite WAL (7d TTL)"]
+    CP --> SLO["SLO Engine (Burn-Rate + Topology DAG)"]
+    SLO -->|"Firing Root Cause"| REM["Tier 0/1/2 Remediator (Circuit Breaker + 2/2 Verify)"]
+    SLO -->|"Downstream Suppressed"| AL["Alert & Incident Store"]
+    REM -->|"Resolved / Escalated"| RCA["Dual-Mode RCA (Timeline + Optional LLM)"]
+```
+
+### Core Layout
+- `sentinel_core/model.py` — Config schema, bounded OOM-safe `RingBuffer`, SQLite WAL storage with 7-day TTL pruning.
+- `sentinel_core/engine.py` — Multi-window SLO burn-rate + hysteresis, `always_on` vs `ephemeral_workstation` liveness, DAG root-cause suppression, Tier 0/1/2 remediator with circuit breaker, deterministic + optional LLM RCA.
+- `sentinel_core/runtime.py` — Host/HTTP/TCP/log-tail collectors, `SentinelAgent`, headless JSON API + Prometheus `/metrics` `ControlPlane`.
+- `sentinel_core/chaos.py` — 4 automated end-to-end chaos benchmarks with real MTTR, noise-reduction, and RSS measurement.
+- `sentinel.py` — Unified CLI (`server` / `agent` / `demo` / `chaos` / `rca`).
+
+## Edge Design Trade-offs
+
+We explicitly avoid reinventing OS-native or heavyweight tools so total runtime RSS stays under **40 MB** (measured **27.09 MB**):
+
+| Concern | What We Deliberately Cut | What `sentinel-lite` Focuses On |
+|---|---|---|
+| **Time-Series DB** | No custom `metrics_1m` rollup engine or TSDB | Lean SQLite WAL + 7-day TTL pruning + `/metrics` for external Prometheus |
+| **Log Pipeline** | No inode/offset tailer, fingerprint DB, or custom log rotation | Read-only file size check + last-N-lines error keyword alerting (leave rotation to host `logrotate`) |
+| **Process Liveness** | No PID/`pgrep` daemon supervision | Leave process keepalive to `launchd`/`procd`/`systemd`; catch **HTTP 500 / timeout semantic hangs** where the PID is alive |
+| **Web UI** | No embedded HTML dashboard | Headless JSON API + Prometheus `/metrics` + CLI |
+| **Workstation Noise** | No false paging when laptops sleep | `ephemeral_workstation` role goes silent (`ephemeral_offline`) on heartbeat timeout; `always_on` nodes alert & suppress children |
+
+## Quick Start
+
+Requires **Python 3.9.6+** or **Python 3.10.7+** with **zero third-party packages**.
+
+```bash
+# 1. One-command local demo (starts mock_target + Control Plane + Agent, injects HTTP 500, self-heals)
+python3 sentinel.py demo --port 8799 --duration 3
+
+# 2. Run automated 4-scenario chaos benchmark suite
+python3 sentinel.py chaos --json
+
+# 3. Start headless Control Plane (JSON API + Prometheus /metrics)
+python3 sentinel.py server --config config.example.json
+
+# 4. Start an edge Agent for a configured node
+python3 sentinel.py agent --config config.example.json --node-id edge-node-01
+
+# 5. Generate Markdown RCA report for a service
+python3 sentinel.py rca --config config.example.json --service api-gateway --no-llm
+```
+
+## Headless JSON API & Prometheus `/metrics`
+
+| Method & Path | Description |
+|---|---|
+| `GET /health` | Control Plane liveness JSON |
+| `GET /api/status` | Nodes, latest SLO evaluations, circuit breaker states, recent remediations |
+| `GET /api/alerts?active=1` | Active firing alerts (or all alerts without `active=1`) |
+| `GET /api/incidents` | Open/resolved incidents with measured MTTR and RCA Markdown |
+| `GET /metrics` | Prometheus text exposition format (`0.0.4`) |
+| `POST /api/ingest` | Agent telemetry ingestion endpoint |
+| `POST /api/rca/generate` | On-demand RCA Markdown generation (`{"service_id": "..."}`) |
+| `POST /api/breaker/reset` | Manually reset an `OPEN` circuit breaker (`{"service_id": "..."}`) |
+
+Sample `/metrics` output:
+```text
+# HELP sentinel_probe_up Service semantic probe availability (1=up, 0=down)
+# TYPE sentinel_probe_up gauge
+sentinel_probe_up{node_id="edge-nas",service_id="payment-api"} 1.0
+# HELP sentinel_alerts_firing Currently firing alerts
+# TYPE sentinel_alerts_firing gauge
+sentinel_alerts_firing 0
+# HELP sentinel_alerts_suppressed Alerts suppressed by topology dependency
+# TYPE sentinel_alerts_suppressed gauge
+sentinel_alerts_suppressed 0
+# HELP sentinel_circuit_breaker_open Circuit breaker state (1=OPEN, 0=CLOSED)
+# TYPE sentinel_circuit_breaker_open gauge
+sentinel_circuit_breaker_open{service_id="payment-api"} 0
+```
+
+## Dual-Mode RCA
+
+1. **Deterministic Mode (Default, Offline)**: Assembles incident window, measured MTTR, suppressed downstream blast radius, probe availability/latency, host memory, recent error log tail, remediation timeline, and recent `git log` commits.
+2. **Optional LLM Mode**: Configure `llm_api_base` + `llm_model` and export `SENTINEL_LLM_API_KEY` (OpenAI-compatible `/chat/completions`) to append a concise Root Cause Hypothesis & Prevention section. Falls back gracefully to deterministic output on any error.
+
+## Verified Chaos Benchmark Results
+
+Verified with `python3 -m unittest discover -s tests -t . -v` (**11/11 passed** on both **Python 3.9.6** and **Python 3.10.19**) and `python3 sentinel.py chaos --json`:
+
+| Benchmark Scenario | Measured Result | Status |
+|---|---|---|
+| **Control Plane RSS Footprint** | **27.09 MB** (`< 40 MB` edge budget) | PASS |
+| **1. HTTP 500 Semantic Hang -> Tier 1 Self-Heal** | Wall MTTR **1.409s** (Incident MTTR **0.78s**), 2/2 probe verified, RCA generated | PASS |
+| **2. Cross-Node Upstream Failure Cascade (5 services)** | **1** root-cause firing, **4** downstream suppressed (**80.0% noise reduction**), `ephemeral_workstation` silent | PASS |
+| **3. Log Size Bloat (0.568 MB > 0.5 MB) + Tail `ERROR`** | Tier 0 read-only alert fired; original log file **untouched** | PASS |
+| **4. Consecutive Remediation Failures -> Storm Guard** | Circuit breaker tripped **OPEN** at **3** attempts; blocked **3** subsequent retry cycles | PASS |
+
+## Security & Read-Only Boundary
+
+- `configs/local_example.json` is a sanitized template showing **Tier 2 read-only advisory monitoring** (e.g., `wjyun-bridge` and `paper-pool-web`).
+- Copy to `configs/local.json` (gitignored) before filling real LAN IPs or paths. Never commit secrets, real LAN addresses, or write to external application databases.
+
+## License
+
+[MIT](LICENSE)

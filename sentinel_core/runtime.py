@@ -1,0 +1,339 @@
+"""Collectors (host, HTTP/TCP probes, log tail), SentinelAgent, and JSON+Prometheus ControlPlane."""
+
+from __future__ import annotations
+
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+import subprocess
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+import urllib.error
+import urllib.request
+
+from sentinel_core.engine import EvaluationResult, Remediator, SLOEngine, generate_rca_report
+from sentinel_core.model import LogWatchConfig, ProbeConfig, RingBuffer, SentinelConfig, Storage
+
+
+def collect_host_metrics(node_id: str, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
+    ts = now_ts if now_ts is not None else time.time()
+    out: List[Dict[str, Any]] = []
+    try:
+        out.append({"ts": ts, "node_id": node_id, "service_id": "host", "metric": "host_load1", "value": round(os.getloadavg()[0], 3)})
+    except OSError:
+        pass
+    try:
+        st = os.statvfs("/")
+        tot, avail = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+        if tot > 0:
+            out.append({"ts": ts, "node_id": node_id, "service_id": "host", "metric": "host_disk_used_pct", "value": round(((tot - avail) / tot) * 100.0, 2)})
+    except OSError:
+        pass
+    mem = _read_memory_used_pct()
+    if mem is not None:
+        out.append({"ts": ts, "node_id": node_id, "service_id": "host", "metric": "host_mem_used_pct", "value": round(mem, 2)})
+    return out
+
+
+def _read_memory_used_pct() -> Optional[float]:
+    sys_name = platform.system()
+    try:
+        if sys_name == "Linux":
+            mem = {ln.split(":")[0]: int(ln.split(":")[1].strip().split()[0]) for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines() if ":" in ln}
+            tot = mem.get("MemTotal", 0)
+            return ((tot - mem.get("MemAvailable", mem.get("MemFree", 0))) / tot) * 100.0 if tot > 0 else None
+        if sys_name == "Darwin":
+            tot = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip())
+            vm = subprocess.check_output(["vm_stat"], text=True, timeout=2)
+            m_ps = re.search(r"page size of (\d+) bytes", vm)
+            ps = int(m_ps.group(1)) if m_ps else 4096
+            pages = {k.strip(): int(v.strip().rstrip(".")) for ln in vm.splitlines() if ":" in ln for k, v in [ln.split(":", 1)] if v.strip().rstrip(".").isdigit()}
+            used = (pages.get("Pages active", 0) + pages.get("Pages wired down", 0) + pages.get("Pages occupied by compressor", 0)) * ps
+            return min(100.0, (used / tot) * 100.0) if tot > 0 else None
+    except Exception:
+        return None
+    return None
+
+
+def run_probe(probe: ProbeConfig, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
+    """HTTP semantic probe (catches 500/hang) or TCP probe."""
+    ts, up, t0 = (now_ts if now_ts is not None else time.time()), 0.0, time.monotonic()
+    if probe.kind == "http":
+        try:
+            with urllib.request.urlopen(urllib.request.Request(probe.target, method="GET"), timeout=probe.timeout_sec) as r:
+                up = 1.0 if 200 <= r.getcode() < 400 else 0.0
+        except (urllib.error.URLError, urllib.error.HTTPError, socket.timeout, TimeoutError, OSError):
+            up = 0.0
+    elif probe.kind == "tcp":
+        host, port = probe.target.rsplit(":", 1)
+        try:
+            with socket.create_connection((host, int(port)), timeout=probe.timeout_sec):
+                up = 1.0
+        except OSError:
+            up = 0.0
+    else:
+        raise ValueError(f"Unsupported probe kind: {probe.kind}")
+    return [
+        {"ts": ts, "node_id": probe.node_id, "service_id": probe.service_id, "metric": "probe_up", "value": up},
+        {"ts": ts, "node_id": probe.node_id, "service_id": probe.service_id, "metric": "probe_latency_ms", "value": round((time.monotonic() - t0) * 1000.0, 2)},
+    ]
+
+
+def check_log_watch(watch: LogWatchConfig, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Read-only log size + last-N-lines error keyword check (no rotation)."""
+    ts, p = (now_ts if now_ts is not None else time.time()), Path(watch.path)
+    if not p.exists():
+        return []
+    try:
+        size_mb = p.stat().st_size / (1024.0 * 1024.0)
+        with open(p, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            chunk = f.read().decode("utf-8", errors="replace")
+        tail = list(deque(chunk.splitlines(), maxlen=max(1, watch.tail_lines)))
+    except OSError:
+        return []
+    hits = [ln.strip() for ln in tail if any(pat in ln for pat in watch.error_patterns)]
+    return [
+        {"ts": ts, "node_id": watch.node_id, "service_id": watch.service_id, "metric": "log_size_mb", "value": round(size_mb, 3)},
+        {"ts": ts, "node_id": watch.node_id, "service_id": watch.service_id, "metric": "log_tail_errors", "value": float(len(hits)), "detail": hits[-1][:300] if hits else ""},
+    ]
+
+
+class SentinelAgent:
+    """Zero-dependency edge Agent with bounded RingBuffer."""
+
+    def __init__(self, config: SentinelConfig, node_id: str, server_url: Optional[str] = None) -> None:
+        self.config, self.node_id = config, node_id
+        self.server_url = (server_url or f"http://{config.server_host}:{config.server_port}").rstrip("/")
+        self.metric_buffer: RingBuffer[Dict[str, Any]] = RingBuffer(capacity=config.agent_buffer_capacity)
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def collect_once(self, now_ts: Optional[float] = None) -> int:
+        ts = now_ts if now_ts is not None else time.time()
+        metrics = collect_host_metrics(self.node_id, now_ts=ts)
+        for p in self.config.probes:
+            if p.node_id == self.node_id:
+                metrics.extend(run_probe(p, now_ts=ts))
+        for lw in self.config.log_watches:
+            if lw.node_id == self.node_id:
+                metrics.extend(check_log_watch(lw, now_ts=ts))
+        metrics.append({"ts": ts, "node_id": self.node_id, "service_id": "sentinel-agent", "metric": "agent_buffer_dropped_total", "value": float(self.metric_buffer.dropped_count)})
+        self.metric_buffer.push_many(metrics)
+        return len(metrics)
+
+    def flush_once(self, max_batch: int = 200) -> bool:
+        batch = self.metric_buffer.drain(max_batch)
+        ncfg = self.config.nodes.get(self.node_id)
+        payload = {"node_id": self.node_id, "role": ncfg.role if ncfg else "always_on", "ts": time.time(), "metrics": batch}
+        req = urllib.request.Request(f"{self.server_url}/api/ingest", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                if 200 <= resp.getcode() < 300:
+                    return True
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError):
+            pass
+        self.metric_buffer.requeue_front(batch)
+        return False
+
+    def start_background(self, interval_sec: Optional[float] = None) -> None:
+        step = float(interval_sec or self.config.agent_flush_interval_sec)
+        self._stop_event.clear()
+
+        def _loop() -> None:
+            while not self._stop_event.is_set():
+                self.collect_once()
+                self.flush_once()
+                self._stop_event.wait(step)
+
+        self._thread = threading.Thread(target=_loop, daemon=True, name=f"agent-{self.node_id}")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=3.0)
+
+
+class _ReusableHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _esc(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+_PROM_META: Dict[str, Tuple[str, str]] = {
+    "probe_up": ("Service semantic probe availability (1=up, 0=down)", "gauge"),
+    "probe_latency_ms": ("Service probe latency in milliseconds", "gauge"),
+    "host_mem_used_pct": ("Host memory usage percentage", "gauge"),
+    "host_disk_used_pct": ("Host root disk usage percentage", "gauge"),
+    "host_load1": ("Host 1-minute load average", "gauge"),
+    "log_size_mb": ("Watched log file size in megabytes", "gauge"),
+    "log_tail_errors": ("Error keyword hits in watched log tail", "gauge"),
+}
+
+
+class ControlPlane:
+    """Headless JSON API + Prometheus /metrics Control Plane."""
+
+    def __init__(self, config: SentinelConfig, storage: Optional[Storage] = None, remediator: Optional[Remediator] = None) -> None:
+        self.config = config
+        self.storage = storage or Storage(config.db_path)
+        self.slo = SLOEngine(config, self.storage)
+        self.remediator = remediator or Remediator(config, self.storage)
+        self.last_evaluations: List[EvaluationResult] = []
+        self._open_incidents: Dict[str, Tuple[str, float]] = {}
+        self._last_prune_ts = 0.0
+        self._stop_event = threading.Event()
+        self._eval_thread: Optional[threading.Thread] = None
+        self._httpd: Optional[ThreadingHTTPServer] = None
+
+    def ingest(self, payload: Dict[str, Any]) -> Dict[str, int]:
+        now = float(payload.get("ts") or time.time())
+        self.storage.upsert_node(str(payload["node_id"]), str(payload.get("role", "always_on")), now, status="online")
+        return {"metrics_ingested": self.storage.insert_metrics(payload.get("metrics", []))}
+
+    def run_evaluation_cycle(self, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        evals = self.slo.evaluate_all(now_ts=now)
+        self.last_evaluations = evals
+        for ev in evals:
+            if ev.status == "firing" and ev.service_id not in self._open_incidents:
+                inc_id = f"inc:{ev.service_id}:{int(now * 1000)}"
+                self._open_incidents[ev.service_id] = (inc_id, now)
+                self.storage.upsert_incident({"incident_id": inc_id, "opened_ts": now, "node_id": ev.node_id, "service_id": ev.service_id, "trigger_rule": ev.reason, "status": "open"})
+                self._notify_webhook(f"[FIRING] {ev.service_id}@{ev.node_id}: {ev.reason}")
+            elif ev.status == "healthy" and ev.service_id in self._open_incidents:
+                inc_id, opened = self._open_incidents.pop(ev.service_id)
+                mttr = max(0.0, now - opened)
+                rca_md = generate_rca_report(self.config, self.storage, ev.service_id, incident_ts=now, mttr_sec=mttr)
+                self.storage.upsert_incident({"incident_id": inc_id, "opened_ts": opened, "resolved_ts": now, "node_id": ev.node_id, "service_id": ev.service_id, "trigger_rule": "slo_burn_rate", "mttr_sec": round(mttr, 2), "rca_markdown": rca_md, "status": "resolved"})
+                self._notify_webhook(f"[RESOLVED] {ev.service_id}@{ev.node_id} MTTR={mttr:.2f}s")
+
+        actions = self.remediator.process_evaluations(evals, now_ts=now) + self.remediator.process_log_watches(now_ts=now)
+        if (now - self._last_prune_ts) > 3600:
+            self.storage.prune_expired(now_ts=now, retention_days=self.config.raw_retention_days)
+            self._last_prune_ts = now
+        return {"evaluations": len(evals), "remediations": actions}
+
+    def render_prometheus_metrics(self) -> str:
+        lines: List[str] = []
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for row in self.storage.latest_metrics():
+            if row["metric"] in _PROM_META:
+                grouped.setdefault(row["metric"], []).append(row)
+        for m, (ht, mt) in _PROM_META.items():
+            rows = grouped.get(m, [])
+            if not rows and m != "probe_up":
+                continue
+            lines.extend([f"# HELP sentinel_{m} {ht}", f"# TYPE sentinel_{m} {mt}"])
+            lines.extend([f'sentinel_{m}{{node_id="{_esc(str(r["node_id"]))}",service_id="{_esc(str(r["service_id"]))}"}} {r["value"]}' for r in rows])
+        firing = sum(1 for e in self.last_evaluations if e.status == "firing")
+        supp = sum(1 for e in self.last_evaluations if e.status == "suppressed")
+        lines.extend([
+            "# HELP sentinel_alerts_firing Currently firing alerts", "# TYPE sentinel_alerts_firing gauge", f"sentinel_alerts_firing {firing}",
+            "# HELP sentinel_alerts_suppressed Alerts suppressed by topology dependency", "# TYPE sentinel_alerts_suppressed gauge", f"sentinel_alerts_suppressed {supp}",
+            "# HELP sentinel_circuit_breaker_open Circuit breaker state (1=OPEN, 0=CLOSED)", "# TYPE sentinel_circuit_breaker_open gauge",
+            *[f'sentinel_circuit_breaker_open{{service_id="{_esc(p.service_id)}"}} {1 if self.remediator.get_breaker(p.service_id).state == "OPEN" else 0}' for p in self.config.probes],
+        ])
+        return "\n".join(lines) + "\n"
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        return {
+            "nodes": self.storage.list_nodes(),
+            "evaluations": [e.__dict__ for e in self.last_evaluations],
+            "breakers": {p.service_id: self.remediator.get_breaker(p.service_id).state for p in self.config.probes},
+            "remediations": self.storage.list_remediations(limit=30),
+        }
+
+    def _notify_webhook(self, text: str) -> None:
+        if not self.config.webhook_url:
+            return
+        try:
+            req = urllib.request.Request(self.config.webhook_url, data=json.dumps({"text": text}).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=2.0):
+                pass
+        except Exception:
+            pass
+
+    def start_http(self, host: Optional[str] = None, port: Optional[int] = None, eval_interval_sec: float = 5.0) -> ThreadingHTTPServer:
+        cp = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send(self, code: int, body: bytes, ctype: str) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _json(self, code: int, data: Any) -> None:
+                self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                if parsed.path in ("/", "/health"):
+                    self._json(200, {"status": "ok", "service": "sentinel-lite"})
+                elif parsed.path == "/api/status":
+                    self._json(200, cp.status_snapshot())
+                elif parsed.path == "/api/alerts":
+                    self._json(200, {"alerts": cp.storage.list_alerts(active_only=parse_qs(parsed.query).get("active", ["0"])[0] == "1")})
+                elif parsed.path == "/api/incidents":
+                    self._json(200, {"incidents": cp.storage.list_incidents()})
+                elif parsed.path == "/metrics":
+                    self._send(200, cp.render_prometheus_metrics().encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
+                else:
+                    self._json(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                try:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    data = json.loads((self.rfile.read(n) if n > 0 else b"{}").decode("utf-8"))
+                except Exception:
+                    self._json(400, {"error": "invalid_json"})
+                    return
+                p = urlparse(self.path).path
+                if p == "/api/ingest":
+                    self._json(200, cp.ingest(data))
+                elif p == "/api/rca/generate":
+                    svc = str(data.get("service_id", ""))
+                    self._json(200, {"service_id": svc, "rca_markdown": generate_rca_report(cp.config, cp.storage, svc)})
+                elif p == "/api/breaker/reset":
+                    svc = str(data.get("service_id", ""))
+                    cp.remediator.reset_breaker(svc)
+                    self._json(200, {"service_id": svc, "breaker": "CLOSED"})
+                else:
+                    self._json(404, {"error": "not_found"})
+
+        self._httpd = _ReusableHTTPServer((host or self.config.server_host, port if port is not None else self.config.server_port), Handler)
+        self._stop_event.clear()
+
+        def _loop() -> None:
+            while not self._stop_event.is_set():
+                self.run_evaluation_cycle()
+                self._stop_event.wait(eval_interval_sec)
+
+        self._eval_thread = threading.Thread(target=_loop, daemon=True, name="slo-eval")
+        self._eval_thread.start()
+        return self._httpd
+
+    def stop_http(self) -> None:
+        self._stop_event.set()
+        if self._httpd:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+        if self._eval_thread:
+            self._eval_thread.join(timeout=3.0)

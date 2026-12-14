@@ -1,0 +1,72 @@
+{
+  "server_host": "127.0.0.1",
+  "server_port": 8799,
+  "db_path": ".sentinel_state/sentinel.db",
+  "raw_retention_days": 7,
+  "agent_buffer_capacity": 1000,
+  "agent_flush_interval_sec": 5,
+  "webhook_url": null,
+  "llm_api_base": null,
+  "llm_api_key_env": "SENTINEL_LLM_API_KEY",
+  "llm_model": "gpt-4o-mini",
+  "nodes": [
+    {
+      "node_id": "edge-node-01",
+      "role": "always_on",
+      "heartbeat_timeout_sec": 45
+    },
+    {
+      "node_id": "dev-workstation",
+      "role": "ephemeral_workstation",
+      "heartbeat_timeout_sec": 60,
+      "parent_node": "edge-node-01"
+    }
+  ],
+  "probes": [
+    {
+      "service_id": "db-primary",
+      "node_id": "edge-node-01",
+      "kind": "tcp",
+      "target": "127.0.0.1:5432",
+      "interval_sec": 10,
+      "timeout_sec": 2.0,
+      "slo_target": 0.999,
+      "tier": 2
+    },
+    {
+      "service_id": "api-gateway",
+      "node_id": "edge-node-01",
+      "kind": "http",
+      "target": "http://127.0.0.1:8080/health",
+      "interval_sec": 10,
+      "timeout_sec": 3.0,
+      "depends_on": ["db-primary"],
+      "slo_target": 0.99,
+      "tier": 1,
+      "restart_cmd": "echo 'replace with host supervisor reload command'"
+    },
+    {
+      "service_id": "local-preview",
+      "node_id": "dev-workstation",
+      "kind": "http",
+      "target": "http://127.0.0.1:3000/health",
+      "interval_sec": 15,
+      "timeout_sec": 2.0,
+      "depends_on": ["api-gateway"],
+      "slo_target": 0.95,
+      "tier": 2
+    }
+  ],
+  "log_watches": [
+    {
+      "watch_id": "api-gateway-log",
+      "node_id": "edge-node-01",
+      "service_id": "api-gateway",
+      "path": "/var/log/api-gateway.log",
+      "max_size_mb": 20.0,
+      "tail_lines": 50,
+      "error_patterns": ["ERROR", "CRITICAL", "Traceback", "Exception"],
+      "tier": 0
+    }
+  ]
+}

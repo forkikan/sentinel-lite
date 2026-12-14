@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.db
+*.db-wal
+*.db-shm
+.sentinel_state/
+configs/local.json
+*.log
+.DS_Store

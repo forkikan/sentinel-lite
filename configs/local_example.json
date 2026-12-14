@@ -1,0 +1,60 @@
+{
+  "_comment": "Template for read-only non-intrusive monitoring of edge NAS bridge and paper-bot web layer. Copy to configs/local.json (gitignored) and replace placeholders. NEVER write to paper.db or touch strategy processes.",
+  "server_host": "127.0.0.1",
+  "server_port": 8799,
+  "db_path": ".sentinel_state/local_sentinel.db",
+  "raw_retention_days": 7,
+  "agent_buffer_capacity": 1000,
+  "agent_flush_interval_sec": 10,
+  "webhook_url": null,
+  "nodes": [
+    {
+      "node_id": "edge-nas",
+      "role": "always_on",
+      "heartbeat_timeout_sec": 60
+    },
+    {
+      "node_id": "mac-workstation",
+      "role": "ephemeral_workstation",
+      "heartbeat_timeout_sec": 60,
+      "parent_node": "edge-nas"
+    }
+  ],
+  "probes": [
+    {
+      "service_id": "wjyun-bridge",
+      "node_id": "edge-nas",
+      "kind": "http",
+      "target": "http://<NAS_LAN_IP>:<BRIDGE_PORT>/health",
+      "interval_sec": 15,
+      "timeout_sec": 3.0,
+      "slo_target": 0.99,
+      "tier": 2,
+      "restart_cmd": "ssh <NAS_HOST> '/etc/init.d/wjyun-bridge restart'  # Tier 2 advisory only"
+    },
+    {
+      "service_id": "paper-pool-web",
+      "node_id": "edge-nas",
+      "kind": "http",
+      "target": "http://<NAS_LAN_IP>:<POOL_WEB_PORT>/api/pool_pulse",
+      "interval_sec": 15,
+      "timeout_sec": 3.0,
+      "depends_on": ["wjyun-bridge"],
+      "slo_target": 0.99,
+      "tier": 2,
+      "restart_cmd": "# Read-only Tier 2 advisory: inspect paper-pool-web via host supervisor; never touch strategy/paper.db"
+    }
+  ],
+  "log_watches": [
+    {
+      "watch_id": "paper-pool-web-log",
+      "node_id": "edge-nas",
+      "service_id": "paper-pool-web",
+      "path": "/path/to/logs/paper-pool-web.log",
+      "max_size_mb": 20.0,
+      "tail_lines": 50,
+      "error_patterns": ["ERROR", "CRITICAL", "Traceback"],
+      "tier": 0
+    }
+  ]
+}
