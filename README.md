@@ -34,8 +34,25 @@ We explicitly avoid reinventing OS-native or heavyweight tools so total runtime 
 | **Time-Series DB** | No custom `metrics_1m` rollup engine or TSDB | Lean SQLite WAL + 7-day TTL pruning + `/metrics` for external Prometheus |
 | **Log Pipeline** | No inode/offset tailer, fingerprint DB, or custom log rotation | Read-only file size check + last-N-lines error keyword alerting (leave rotation to host `logrotate`) |
 | **Process Liveness** | No PID/`pgrep` daemon supervision | Leave process keepalive to `launchd`/`procd`/`systemd`; catch **HTTP 500 / timeout semantic hangs** where the PID is alive |
-| **Web UI** | No React/Node frontend build chain or custom charting engine | Optional zero-dep single-file status page (`GET /`) over `/api/status` + pre-provisioned Prometheus/Grafana stack |
+| **Web UI** | No React/Node frontend build chain or custom charting engine | Optional zero-dep single-file status page (`GET /`) with inline SVG trends over SQLite-downsampled series + pre-provisioned Prometheus/Grafana stack |
 | **Workstation Noise** | No false paging when laptops sleep | `ephemeral_workstation` role goes silent (`ephemeral_offline`) on heartbeat timeout; `always_on` nodes alert & suppress children |
+
+## Three-Tier Observability Ladder
+
+Pick the lightest tier that meets your retention and visualization needs; all three read the same standard `/metrics` endpoint.
+
+| Tier | Stack | Runtime Footprint (RSS) | Best For |
+|---|---|---|---|
+| **1. Built-in (Zero-Dep)** | `sentinel-lite` SQLite bucket downsampling + single-file inline SVG dashboard (`GET /`, 1h/6h/24h) | ~25 MB measured (24.98 MB on ARM64 OpenWrt NAS) | 1 GB-class edge nodes, air-gapped LANs, instant incident triage |
+| **2. Lightweight (`deploy/docker-compose.vm.yml`)** | VictoriaMetrics single-node + `vmui` (15s scrape, 7d retention, 30% memory cap) | ~40 MB | Single-node NAS/homelab needing MetricsQL queries and longer trend ranges with minimal ops |
+| **3. Enterprise (root `docker-compose.yml`, unchanged)** | Prometheus + Grafana (pre-provisioned dashboard) | Hundreds of MB+ | Multi-node production, long-term storage, existing Grafana/Alertmanager workflows |
+
+```bash
+# Tier 2 lightweight VictoriaMetrics quickstart
+docker compose -f deploy/docker-compose.vm.yml up -d
+# Sentinel UI:   http://127.0.0.1:8799/
+# vmui:          http://127.0.0.1:8428/vmui
+```
 
 ## Quick Start
 
@@ -62,11 +79,12 @@ python3 sentinel.py rca --config config.example.json --service api-gateway --no-
 
 | Method & Path | Description |
 |---|---|
-| `GET /` | Zero-dependency single-file live SRE status page (polls `/api/status`) |
+| `GET /` | Zero-dependency single-file live SRE status page with 1h/6h/24h inline SVG trend charts (polls `/api/status` + `/api/metrics/series`) |
 | `GET /health` | Control Plane liveness JSON |
 | `GET /api/status` | Nodes, latest SLO evaluations, circuit breaker states, recent remediations |
 | `GET /api/alerts?active=1` | Active firing alerts (or all alerts without `active=1`) |
 | `GET /api/incidents` | Open/resolved incidents with measured MTTR and RCA Markdown |
+| `GET /api/metrics/series?window=1h\|6h\|24h` | SQLite-downsampled trend series for host memory/load, probe latency, and service availability (invalid window falls back to `1h`) |
 | `GET /metrics` | Prometheus text exposition format (`0.0.4`) |
 | `POST /api/ingest` | Agent telemetry ingestion endpoint |
 | `POST /api/rca/generate` | On-demand RCA Markdown generation (`{"service_id": "..."}`) |
@@ -112,7 +130,7 @@ docker compose up --build
 
 ## Verified Chaos Benchmark Results
 
-Verified across both **macOS workstation** (Python 3.9.6 & 3.10.19) and **real ARM64 OpenWrt NAS** (RK3328 aarch64, musl 1.2.5, Python 3.10.7, 987 MB RAM) using `python3 -m unittest discover -s tests -t . -v` (**17/17 passed** including SQLite WAL concurrency, disconnect/reconnect, malformed HTTP, and Feishu webhook resilience tests; CI runs Python 3.9 / 3.10 / 3.12 matrix) and `python3 sentinel.py chaos --json`:
+Verified across both **macOS workstation** (Python 3.9.6 & 3.10.19) and **real ARM64 OpenWrt NAS** (RK3328 aarch64, musl 1.2.5, Python 3.10.7, 987 MB RAM) using `python3 -m unittest discover -s tests -t . -v` (**20/20 passed** including SQLite WAL concurrency, disconnect/reconnect, malformed HTTP, SQLite series downsampling, SVG dashboard, and Feishu webhook resilience tests; CI runs Python 3.9 / 3.10 / 3.12 matrix) and `python3 sentinel.py chaos --json`:
 
 | Benchmark Scenario | macOS Measured Result | ARM64 OpenWrt NAS (987 MB RAM) Measured Result | Status |
 |---|---|---|---|

@@ -259,6 +259,68 @@ class ControlPlane:
         ])
         return "\n".join(lines) + "\n"
 
+    def get_metrics_series(self, window: str = "1h", now_ts: Optional[float] = None) -> Dict[str, Any]:
+        """Return downsampled trend series for the dashboard over a fixed time window."""
+        windows: Dict[str, Tuple[int, int]] = {
+            "1h": (3600, 30),
+            "6h": (21600, 180),
+            "24h": (86400, 720),
+        }
+        win = window if window in windows else "1h"
+        window_sec, bucket_sec = windows[win]
+        now = float(now_ts) if now_ts is not None else time.time()
+        since_ts = now - window_sec
+        rows = self.storage.query_series(
+            ["host_mem_used_pct", "host_load1", "probe_latency_ms", "probe_up"],
+            since_ts,
+            bucket_sec,
+        )
+        host_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        latency_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        avail_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for row in rows:
+            metric, node_id, service_id = row["metric"], row["node_id"], row["service_id"]
+            ts, val = row["bucket_ts"], row["value"]
+            if metric in ("host_mem_used_pct", "host_load1"):
+                key = (node_id, metric)
+                if key not in host_map:
+                    host_map[key] = {
+                        "series_id": f"{node_id}:{metric}",
+                        "node_id": node_id,
+                        "metric": metric,
+                        "points": [],
+                    }
+                host_map[key]["points"].append([ts, round(val, 2)])
+            elif metric == "probe_latency_ms":
+                key = (service_id, node_id)
+                if key not in latency_map:
+                    latency_map[key] = {
+                        "series_id": f"{service_id}@{node_id}",
+                        "service_id": service_id,
+                        "node_id": node_id,
+                        "points": [],
+                    }
+                latency_map[key]["points"].append([ts, round(val, 2)])
+            elif metric == "probe_up":
+                key = (service_id, node_id)
+                if key not in avail_map:
+                    avail_map[key] = {
+                        "series_id": f"{service_id}@{node_id}",
+                        "service_id": service_id,
+                        "node_id": node_id,
+                        "points": [],
+                    }
+                avail_map[key]["points"].append([ts, round(val * 100.0, 2)])
+        return {
+            "window": win,
+            "bucket_sec": bucket_sec,
+            "since_ts": since_ts,
+            "now_ts": now,
+            "host": sorted(host_map.values(), key=lambda s: s["series_id"]),
+            "latency_ms": sorted(latency_map.values(), key=lambda s: s["series_id"]),
+            "availability_pct": sorted(avail_map.values(), key=lambda s: s["series_id"]),
+        }
+
     def status_snapshot(self) -> Dict[str, Any]:
         return {
             "nodes": self.storage.list_nodes(),
@@ -310,6 +372,9 @@ class ControlPlane:
                     self._json(200, {"alerts": cp.storage.list_alerts(active_only=parse_qs(parsed.query).get("active", ["0"])[0] == "1")})
                 elif parsed.path == "/api/incidents":
                     self._json(200, {"incidents": cp.storage.list_incidents()})
+                elif parsed.path == "/api/metrics/series":
+                    win = parse_qs(parsed.query).get("window", ["1h"])[0]
+                    self._json(200, cp.get_metrics_series(win))
                 elif parsed.path == "/metrics":
                     self._send(200, cp.render_prometheus_metrics().encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
                 else:

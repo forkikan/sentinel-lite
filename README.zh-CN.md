@@ -34,8 +34,25 @@ flowchart LR
 | **时序数据库** | 不自研 `metrics_1m` 聚合引擎或 TSDB | 轻量 SQLite WAL + 7 天 TTL 清理 + 暴露 `/metrics` 对接外部 Prometheus |
 | **日志采集链** | 不写 inode/offset 追踪器、指纹库或自研日志轮转 | 只读文件体积检测 + 末尾 N 行错误关键字告警（轮转交给宿主机 `logrotate`） |
 | **进程保活** | 不做 PID/`pgrep` 进程守护 | 进程拉起交给 `launchd`/`procd`/`systemd`；专注捕获 **PID 存活但 HTTP 500/超时的语义假死** |
-| **Web 前端** | 不引入 React/Node 构建链或重型图表引擎 | 内置零依赖单文件实时状态页（`GET /`），同时提供开箱即用的 Prometheus + Grafana 编排 |
+| **Web 前端** | 不引入 React/Node 构建链或重型图表引擎 | 内置零依赖单文件状态页（`GET /`），内置 SQLite 桶降采样 + 内联 SVG 趋势图，同时提供开箱即用的 Prometheus + Grafana 编排 |
 | **工作站误报** | 笔记本休眠时不发误报噪声 | `ephemeral_workstation` 心跳超时后静默置为 `ephemeral_offline`；仅 `always_on` 节点触发告警与下游抑制 |
+
+## 三层可观测性阶梯（Three-Tier Observability Ladder）
+
+按留存周期与可视化需求选择最轻的一层即可；三层均读取同一标准 `/metrics` 端点：
+
+| 层级 | 技术栈 | 运行期内存（RSS） | 适用场景 |
+|---|---|---|---|
+| **1. 内置零依赖** | `sentinel-lite` SQLite 分桶降采样 + 单文件内联 SVG 趋势看板（`GET /`，1h/6h/24h） | 实测约 25 MB（ARM64 OpenWrt NAS 为 24.98 MB） | 1 GB 级边缘节点、断网内网、现场快速定位 |
+| **2. 轻量级（`deploy/docker-compose.vm.yml`）** | VictoriaMetrics 单节点 + `vmui`（15s 抓取、7 天留存、30% 内存上限） | 约 40 MB | 单节点 NAS/家庭实验室，需要 MetricsQL 查询与更长趋势且运维极简 |
+| **3. 企业级（根目录 `docker-compose.yml`，保持不变）** | Prometheus + Grafana（预置面板） | 数百 MB 以上 | 多节点生产环境、长期存储、已有 Grafana/Alertmanager 工作流 |
+
+```bash
+# 第二层轻量 VictoriaMetrics 快速启动
+docker compose -f deploy/docker-compose.vm.yml up -d
+# Sentinel 看板: http://127.0.0.1:8799/
+# vmui:          http://127.0.0.1:8428/vmui
+```
 
 ## 快速开始
 
@@ -62,11 +79,12 @@ python3 sentinel.py rca --config config.example.json --service api-gateway --no-
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /` | 零依赖单文件实时 SRE 状态看板（每 5 秒轮询 `/api/status`） |
+| `GET /` | 零依赖单文件实时 SRE 状态看板，含 1h/6h/24h 内联 SVG 趋势图（轮询 `/api/status` 与 `/api/metrics/series`） |
 | `GET /health` | 控制平面存活探针（JSON） |
 | `GET /api/status` | 节点列表、最新 SLO 评估、熔断器状态与近期自愈记录 |
 | `GET /api/alerts?active=1` | 当前触发中的告警（去掉 `active=1` 返回全部历史告警） |
 | `GET /api/incidents` | 进行中/已恢复的事件列表，含实测 MTTR 与 RCA Markdown |
+| `GET /api/metrics/series?window=1h\|6h\|24h` | SQLite 分桶降采样的趋势序列（主机内存/负载、探针延迟、服务可用率；非法窗口回退 `1h`） |
 | `GET /metrics` | Prometheus 文本指标暴露（`0.0.4`） |
 | `POST /api/ingest` | Agent 遥测数据上报入口 |
 | `POST /api/rca/generate` | 按需生成 RCA Markdown 报告（`{"service_id": "..."}`） |
@@ -112,7 +130,7 @@ docker compose up --build
 
 ## 实测混沌基准结果
 
-已在 **macOS 工作站**（Python 3.9.6 & 3.10.19）与 **真实 ARM64 OpenWrt NAS**（RK3328 aarch64，musl 1.2.5，Python 3.10.7，987 MB RAM）双环境完成验证：`python3 -m unittest discover -s tests -t . -v`（**17/17 全部通过**，覆盖 SQLite WAL 并发、断连重连、畸形 HTTP 与飞书 Webhook 韧性测试；GitHub Actions CI 跑 Python 3.9 / 3.10 / 3.12 矩阵）及 `python3 sentinel.py chaos --json`：
+已在 **macOS 工作站**（Python 3.9.6 & 3.10.19）与 **真实 ARM64 OpenWrt NAS**（RK3328 aarch64，musl 1.2.5，Python 3.10.7，987 MB RAM）双环境完成验证：`python3 -m unittest discover -s tests -t . -v`（**20/20 全部通过**，覆盖 SQLite WAL 并发、断连重连、畸形 HTTP、SQLite 时序降采样、SVG 趋势看板与飞书 Webhook 韧性测试；GitHub Actions CI 跑 Python 3.9 / 3.10 / 3.12 矩阵）及 `python3 sentinel.py chaos --json`：
 
 | 基准测试场景 | macOS 实测结果 | ARM64 OpenWrt NAS (987 MB RAM) 实测结果 | 状态 |
 |---|---|---|---|

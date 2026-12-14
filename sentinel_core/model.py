@@ -250,6 +250,41 @@ class Storage:
             ).fetchall()
         return [(float(r["ts"]), float(r["value"])) for r in rows]
 
+    def query_series(self, metrics: List[str], since_ts: float, bucket_sec: int, max_points: int = 120) -> List[Dict[str, Any]]:
+        """Aggregate metrics into time buckets directly in SQLite, keeping the latest max_points buckets per series."""
+        if not metrics or bucket_sec <= 0 or max_points <= 0:
+            return []
+        placeholders = ",".join("?" for _ in metrics)
+        sql = f"""
+        SELECT metric, node_id, service_id, bucket_ts, avg_value FROM (
+            SELECT metric, node_id, service_id,
+                   CAST(ts / ? AS INTEGER) * ? AS bucket_ts,
+                   AVG(value) AS avg_value,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY metric, node_id, service_id
+                       ORDER BY CAST(ts / ? AS INTEGER) DESC
+                   ) AS rn
+            FROM metrics_raw
+            WHERE metric IN ({placeholders}) AND ts >= ?
+            GROUP BY metric, node_id, service_id, CAST(ts / ? AS INTEGER)
+        )
+        WHERE rn <= ?
+        ORDER BY metric, node_id, service_id, bucket_ts ASC
+        """
+        params: List[Any] = [bucket_sec, bucket_sec, bucket_sec, *metrics, since_ts, bucket_sec, max_points]
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [
+            {
+                "metric": str(r["metric"]),
+                "node_id": str(r["node_id"]),
+                "service_id": str(r["service_id"]),
+                "bucket_ts": int(r["bucket_ts"]),
+                "value": float(r["avg_value"]),
+            }
+            for r in rows
+        ]
+
     def query_metric_details(self, service_id: str, metric: str, since_ts: float, until_ts: Optional[float] = None) -> List[Dict[str, Any]]:
         until = until_ts if until_ts is not None else time.time() + 1.0
         with self._lock:

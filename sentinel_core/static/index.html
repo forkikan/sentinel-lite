@@ -40,6 +40,17 @@
   .modal{background:var(--panel);border:1px solid var(--border);border-radius:8px;max-width:780px;width:100%;max-height:80vh;display:flex;flex-direction:column;}
   .modal-hd{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid var(--border);}
   .modal pre{padding:16px;overflow:auto;white-space:pre-wrap;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--text);}
+  .trend-toggles{display:flex;gap:6px;align-items:center;}
+  .trend-toggles button.active{border-color:var(--accent);color:var(--accent);background:rgba(88,166,255,.12);}
+  .trend-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;padding:14px 16px;}
+  .trend-card{background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:12px;min-width:0;}
+  .trend-title{font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;margin-bottom:6px;}
+  .trend-chart{width:100%;}
+  .trend-chart svg{width:100%;height:160px;display:block;overflow:visible;}
+  .trend-legend{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px;font-size:11px;color:var(--muted);}
+  .trend-legend .lg{display:flex;align-items:center;gap:5px;}
+  .trend-legend .sw{width:9px;height:9px;border-radius:2px;display:inline-block;flex:0 0 auto;}
+  .trend-legend .lv{color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}
 </style>
 </head>
 <body>
@@ -81,6 +92,30 @@
   <div class="table-wrap"><table><thead><tr><th>Incident ID</th><th>Service</th><th>Status</th><th>MTTR (s)</th><th>Trigger</th></tr></thead><tbody id="tb-inc"></tbody></table></div>
 </section>
 
+<section id="trends">
+  <h2>Trends (Zero-Dep SVG)
+    <span class="trend-toggles">
+      <button data-window="1h" class="active" onclick="setTrendWindow('1h')">1h</button>
+      <button data-window="6h" onclick="setTrendWindow('6h')">6h</button>
+      <button data-window="24h" onclick="setTrendWindow('24h')">24h</button>
+    </span>
+  </h2>
+  <div class="trend-grid">
+    <div class="trend-card">
+      <div class="trend-title">Host Memory (%) &amp; Load1</div>
+      <div id="chart-host" class="trend-chart"></div>
+    </div>
+    <div class="trend-card">
+      <div class="trend-title">Probe Latency (ms)</div>
+      <div id="chart-latency" class="trend-chart"></div>
+    </div>
+    <div class="trend-card">
+      <div class="trend-title">Service Availability (%)</div>
+      <div id="chart-avail" class="trend-chart"></div>
+    </div>
+  </div>
+</section>
+
 <div id="modal" class="modal-bg" onclick="if(event.target===this)closeModal()">
   <div class="modal">
     <div class="modal-hd"><strong id="modal-title">Incident RCA</strong><button onclick="closeModal()">Close</button></div>
@@ -110,14 +145,82 @@ async function viewRca(svc){
   document.getElementById("modal-body").textContent = d.rca_markdown || "(empty)";
   document.getElementById("modal").classList.add("open");
 }
+let trendWindow = "1h";
+function setTrendWindow(w){
+  trendWindow = w;
+  document.querySelectorAll(".trend-toggles button").forEach(b => b.classList.toggle("active", b.dataset.window === w));
+  refreshAll();
+}
+function renderTrendChart(elId, seriesList, opts){
+  const el = document.getElementById(elId);
+  const all = [];
+  seriesList.forEach(s => (s.points || []).forEach(p => all.push(p)));
+  if (!all.length){ el.innerHTML = `<div class="empty">No samples yet for this window</div>`; return; }
+  const W = 320, H = 160, x0 = 40, x1 = 310, y0 = 12, y1 = 132;
+  let minT = Infinity, maxT = -Infinity, minV = Infinity, maxV = -Infinity;
+  all.forEach(([t, v]) => { if (t < minT) minT = t; if (t > maxT) maxT = t; if (v < minV) minV = v; if (v > maxV) maxV = v; });
+  if (opts && opts.fixedMin != null) minV = opts.fixedMin;
+  if (opts && opts.fixedMax != null) maxV = opts.fixedMax;
+  if (maxV === minV) { maxV = minV + 1; minV = Math.max(0, minV - 1); }
+  const spanT = (maxT - minT) || 1, spanV = (maxV - minV) || 1;
+  const px = t => x0 + ((t - minT) / spanT) * (x1 - x0);
+  const py = v => y1 - ((v - minV) / spanV) * (y1 - y0);
+  const unit = (opts && opts.unit) || "";
+  const grid = [0, 0.5, 1].map(f => {
+    const y = y1 - f * (y1 - y0);
+    return `<line x1="${x0}" y1="${y}" x2="${x1}" y2="${y}" stroke="#30363d" stroke-width="1" stroke-dasharray="2 3"/>`;
+  }).join("");
+  const lines = seriesList.map(s => {
+    const pts = (s.points || []).map(([t, v]) => `${px(t).toFixed(2)},${py(v).toFixed(2)}`).join(" ");
+    if (!pts) return "";
+    if ((s.points || []).length === 1) {
+      return `<circle cx="${px(s.points[0][0]).toFixed(2)}" cy="${py(s.points[0][1]).toFixed(2)}" r="2.5" fill="${s.color}"/>`;
+    }
+    return `<polyline fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/>`;
+  }).join("");
+  const fmtT = t => new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+  const fmtV = v => Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1);
+  const svg = `<svg viewBox="0 0 ${W} ${H}" role="img">` +
+    grid +
+    `<text x="${x0 - 4}" y="${y0 + 4}" fill="#8b949e" font-size="9" text-anchor="end">${esc(fmtV(maxV))}${esc(unit)}</text>` +
+    `<text x="${x0 - 4}" y="${y1}" fill="#8b949e" font-size="9" text-anchor="end">${esc(fmtV(minV))}${esc(unit)}</text>` +
+    `<text x="${x0}" y="${H - 4}" fill="#8b949e" font-size="9" text-anchor="start">${esc(fmtT(minT))}</text>` +
+    `<text x="${x1}" y="${H - 4}" fill="#8b949e" font-size="9" text-anchor="end">${esc(fmtT(maxT))}</text>` +
+    lines + `</svg>`;
+  const legend = `<div class="trend-legend">` + seriesList.map(s => {
+    const pts = s.points || [];
+    const lv = pts.length ? Number(pts[pts.length - 1][1]).toFixed(2) + unit : "-";
+    return `<span class="lg"><span class="sw" style="background:${s.color}"></span>${esc(s.label)} <span class="lv">${esc(lv)}</span></span>`;
+  }).join("") + `</div>`;
+  el.innerHTML = svg + legend;
+}
+function renderTrends(d){
+  const palette = ["#58a6ff", "#d29922", "#3fb950", "#bc8cff", "#ff7b72", "#79c0ff"];
+  const hostSeries = (d.host || []).map((s, i) => ({
+    label: `${s.node_id} ${s.metric === "host_mem_used_pct" ? "mem%" : "load1"}`,
+    color: s.metric === "host_mem_used_pct" ? "#58a6ff" : "#d29922",
+    points: s.points || [],
+  }));
+  renderTrendChart("chart-host", hostSeries, {});
+  const latSeries = (d.latency_ms || []).map((s, i) => ({label: s.series_id, color: palette[i % palette.length], points: s.points || []}));
+  renderTrendChart("chart-latency", latSeries, {unit: "ms"});
+  const availSeries = (d.availability_pct || []).map((s, i) => ({label: s.series_id, color: palette[(i + 2) % palette.length], points: s.points || []}));
+  renderTrendChart("chart-avail", availSeries, {fixedMin: 0, fixedMax: 100, unit: "%"});
+}
 async function refreshAll(){
   const dot = document.getElementById("dot");
   const banner = document.getElementById("banner");
   try {
-    const [stR, alR, inR] = await Promise.all([fetch("/api/status"), fetch("/api/alerts?active=1"), fetch("/api/incidents")]);
+    const [stR, alR, inR, trR] = await Promise.all([
+      fetch("/api/status"),
+      fetch("/api/alerts?active=1"),
+      fetch("/api/incidents"),
+      fetch(`/api/metrics/series?window=${trendWindow}`)
+    ]);
     if (!stR.ok) throw new Error("HTTP " + stR.status);
     const st = await stR.json();
     const inc = inR.ok ? (await inR.json()).incidents || [] : [];
+    const tr = trR.ok ? await trR.json() : null;
     const nodes = st.nodes || [], evals = st.evaluations || [], breakers = st.breakers || {}, rems = st.remediations || [];
     dot.classList.remove("err");
     banner.style.display = "none";
@@ -154,6 +257,8 @@ async function refreshAll(){
       `<tr><td class="mono">${esc(i.incident_id)}</td><td class="mono">${esc(i.service_id)}</td><td>${badge(i.status)}</td>` +
       `<td class="mono">${i.mttr_sec != null ? Number(i.mttr_sec).toFixed(2) : "-"}</td><td class="mono">${esc(i.trigger_rule)}</td></tr>`
     ).join("") : `<tr><td colspan="5" class="empty">No incidents recorded</td></tr>`;
+
+    if (tr) renderTrends(tr);
   } catch (err) {
     dot.classList.add("err");
     banner.textContent = "Failed to poll control plane API: " + err.message;

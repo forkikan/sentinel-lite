@@ -1,0 +1,24 @@
+services:
+  sentinel-server:
+    build: ..
+    ports:
+      - "8799:8799"
+
+  sentinel-agent:
+    build: ..
+    command: ["python", "sentinel.py", "agent", "--config", "/app/config.example.json", "--node-id", "edge-node-01", "--server-url", "http://sentinel-server:8799"]
+    depends_on:
+      - sentinel-server
+
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.106.1
+    command:
+      - "-promscrape.config=/etc/vm/scrape.yml"
+      - "-retentionPeriod=7d"
+      - "-memory.allowedPercent=30"
+    volumes:
+      - ./vm-scrape.yml:/etc/vm/scrape.yml:ro
+    ports:
+      - "8428:8428"
+    depends_on:
+      - sentinel-server

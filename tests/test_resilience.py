@@ -223,5 +223,127 @@ class TestResilienceAndConcurrency(unittest.TestCase):
         self.assertEqual(generic, {"text": "alert"})
 
 
+    def test_query_series_sqlite_downsampling_and_max_points(self) -> None:
+        """SQLite GROUP BY downsampling averages buckets and caps each series to latest max_points."""
+        st = Storage(":memory:")
+        try:
+            st.insert_metrics([
+                {"ts": 1000.0, "node_id": "n1", "service_id": "host", "metric": "host_mem_used_pct", "value": 10.0},
+                {"ts": 1002.0, "node_id": "n1", "service_id": "host", "metric": "host_mem_used_pct", "value": 20.0},
+                {"ts": 1015.0, "node_id": "n1", "service_id": "host", "metric": "host_mem_used_pct", "value": 30.0},
+                {"ts": 1005.0, "node_id": "n1", "service_id": "svc1", "metric": "probe_latency_ms", "value": 5.0},
+                {"ts": 1005.0, "node_id": "n1", "service_id": "svc1", "metric": "ignored_metric", "value": 99.0},
+            ])
+            rows = st.query_series(["host_mem_used_pct", "probe_latency_ms"], since_ts=0.0, bucket_sec=10)
+            self.assertEqual(len(rows), 3)
+            mem = [r for r in rows if r["metric"] == "host_mem_used_pct"]
+            self.assertEqual([r["bucket_ts"] for r in mem], [1000, 1010])
+            self.assertAlmostEqual(mem[0]["value"], 15.0, places=6)
+            self.assertAlmostEqual(mem[1]["value"], 30.0, places=6)
+            self.assertEqual(mem[0]["node_id"], "n1")
+            self.assertEqual(mem[0]["service_id"], "host")
+            self.assertFalse(any(r["metric"] == "ignored_metric" for r in rows))
+
+            # 150 buckets -> max_points caps to the latest 5 buckets in ascending order.
+            st.insert_metrics([
+                {"ts": 2100.0 + i * 30.0, "node_id": "n2", "service_id": "host", "metric": "host_load1", "value": float(i)}
+                for i in range(150)
+            ])
+            capped = st.query_series(["host_load1"], since_ts=0.0, bucket_sec=30, max_points=5)
+            self.assertEqual(len(capped), 5)
+            self.assertEqual([r["bucket_ts"] for r in capped], [2100 + i * 30 for i in range(145, 150)])
+            self.assertEqual([round(r["value"]) for r in capped], [145, 146, 147, 148, 149])
+            self.assertEqual(st.query_series(["host_load1"], 0.0, 30, max_points=0), [])
+        finally:
+            st.close()
+
+    def test_metrics_series_windows_fallback_and_empty_db(self) -> None:
+        """get_metrics_series returns downsampled series for 1h/6h/24h, falls back on invalid window, handles empty DB."""
+        cp = ControlPlane(SentinelConfig(db_path=":memory:"), Storage(":memory:"))
+        try:
+            now = 1700000000.0
+            empty = cp.get_metrics_series("1h", now_ts=now)
+            self.assertEqual(empty["window"], "1h")
+            self.assertEqual(empty["host"], [])
+            self.assertEqual(empty["latency_ms"], [])
+            self.assertEqual(empty["availability_pct"], [])
+            self.assertEqual(empty["since_ts"], now - 3600)
+
+            cp.storage.insert_metrics([
+                {"ts": now - 120.0, "node_id": "n1", "service_id": "host", "metric": "host_mem_used_pct", "value": 42.5},
+                {"ts": now - 90.0, "node_id": "n1", "service_id": "host", "metric": "host_load1", "value": 1.235},
+                {"ts": now - 60.0, "node_id": "n1", "service_id": "api", "metric": "probe_latency_ms", "value": 12.345},
+                {"ts": now - 55.0, "node_id": "n1", "service_id": "api", "metric": "probe_up", "value": 1.0},
+                {"ts": now - 50.0, "node_id": "n1", "service_id": "api", "metric": "probe_up", "value": 0.0},
+            ])
+            d1 = cp.get_metrics_series("1h", now_ts=now)
+            self.assertEqual((d1["window"], d1["bucket_sec"], d1["now_ts"]), ("1h", 30, now))
+            host = {s["series_id"]: s for s in d1["host"]}
+            self.assertIn("n1:host_mem_used_pct", host)
+            self.assertEqual(host["n1:host_mem_used_pct"]["metric"], "host_mem_used_pct")
+            self.assertIn("n1:host_load1", host)
+            self.assertEqual(len(host["n1:host_mem_used_pct"]["points"]), 1)
+            self.assertEqual(host["n1:host_mem_used_pct"]["points"][0][1], 42.5)
+            lat = {s["series_id"]: s for s in d1["latency_ms"]}
+            self.assertIn("api@n1", lat)
+            self.assertEqual(lat["api@n1"]["points"][0][1], 12.35)
+            avail = {s["series_id"]: s for s in d1["availability_pct"]}
+            self.assertIn("api@n1", avail)
+            for _, pct in avail["api@n1"]["points"]:
+                self.assertIn(pct, (0.0, 100.0))
+
+            d6 = cp.get_metrics_series("6h", now_ts=now)
+            self.assertEqual((d6["window"], d6["bucket_sec"]), ("6h", 180))
+            self.assertEqual(d6["since_ts"], now - 21600)
+            d24 = cp.get_metrics_series("24h", now_ts=now)
+            self.assertEqual((d24["window"], d24["bucket_sec"]), ("24h", 720))
+            self.assertEqual(d24["since_ts"], now - 86400)
+            dfb = cp.get_metrics_series("99d", now_ts=now)
+            self.assertEqual((dfb["window"], dfb["bucket_sec"]), ("1h", 30))
+        finally:
+            cp.storage.close()
+
+    def test_metrics_series_http_endpoint(self) -> None:
+        """GET /api/metrics/series exposes 1h/6h/24h windows and invalid fallback; GET / has SVG trends."""
+        port = _free_port()
+        cfg = SentinelConfig(server_host="127.0.0.1", server_port=port, db_path=":memory:")
+        cp = ControlPlane(cfg, Storage(":memory:"))
+        now = time.time()
+        cp.storage.insert_metrics([
+            {"ts": now - 30.0, "node_id": "n1", "service_id": "host", "metric": "host_mem_used_pct", "value": 55.5},
+            {"ts": now - 30.0, "node_id": "n1", "service_id": "api", "metric": "probe_latency_ms", "value": 8.0},
+            {"ts": now - 30.0, "node_id": "n1", "service_id": "api", "metric": "probe_up", "value": 1.0},
+        ])
+        httpd = cp.start_http(eval_interval_sec=60.0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            for win, bucket in (("1h", 30), ("6h", 180), ("24h", 720)):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics/series?window={win}", timeout=2) as r:
+                    self.assertEqual(r.getcode(), 200)
+                    data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(data["window"], win)
+                self.assertEqual(data["bucket_sec"], bucket)
+                self.assertTrue(data["host"])
+                self.assertTrue(data["latency_ms"])
+                self.assertTrue(data["availability_pct"])
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics/series?window=bogus", timeout=2) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            self.assertEqual((data["window"], data["bucket_sec"]), ("1h", 30))
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as r:
+                html = r.read().decode("utf-8")
+            self.assertIn("Trends (Zero-Dep SVG)", html)
+            self.assertIn("/api/metrics/series", html)
+            self.assertIn("polyline", html)
+            self.assertIn("chart-host", html)
+            self.assertIn("chart-latency", html)
+            self.assertIn("chart-avail", html)
+            self.assertNotIn("<script src", html)
+        finally:
+            cp.stop_http()
+            cp.storage.close()
+
+
 if __name__ == "__main__":
     unittest.main()
