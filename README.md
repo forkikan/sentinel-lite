@@ -1,5 +1,7 @@
 # sentinel-lite
 
+**English** | [简体中文](README.zh-CN.md)
+
 > Lean, zero-dependency SRE observability, cross-node SLO topology suppression, and guardrailed Tier 0/1/2 remediation for memory-constrained edge nodes (e.g., 987 MB RAM OpenWrt NAS on Python 3.10.7 + macOS workstations on Python 3.9.6).
 
 ## Architecture
