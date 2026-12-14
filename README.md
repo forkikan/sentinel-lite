@@ -25,7 +25,7 @@ flowchart LR
 
 ## Edge Design Trade-offs
 
-We explicitly avoid reinventing OS-native or heavyweight tools so total runtime RSS stays under **40 MB** (measured **27.09 MB**):
+We explicitly avoid reinventing OS-native or heavyweight tools so total runtime RSS stays under **40 MB** (measured **24.98 MB** on ARM64 OpenWrt NAS and **27.09 MB** on macOS):
 
 | Concern | What We Deliberately Cut | What `sentinel-lite` Focuses On |
 |---|---|---|
@@ -92,15 +92,15 @@ sentinel_circuit_breaker_open{service_id="payment-api"} 0
 
 ## Verified Chaos Benchmark Results
 
-Verified with `python3 -m unittest discover -s tests -t . -v` (**11/11 passed** on both **Python 3.9.6** and **Python 3.10.19**) and `python3 sentinel.py chaos --json`:
+Verified across both **macOS workstation** (Python 3.9.6 & 3.10.19) and **real ARM64 OpenWrt NAS** (RK3328 aarch64, musl 1.2.5, Python 3.10.7, 987 MB RAM) using `python3 -m unittest discover -s tests -t . -v` (**11/11 passed** on all targets; `10.869s` on ARM64 NAS) and `python3 sentinel.py chaos --json`:
 
-| Benchmark Scenario | Measured Result | Status |
-|---|---|---|
-| **Control Plane RSS Footprint** | **27.09 MB** (`< 40 MB` edge budget) | PASS |
-| **1. HTTP 500 Semantic Hang -> Tier 1 Self-Heal** | Wall MTTR **1.409s** (Incident MTTR **0.78s**), 2/2 probe verified, RCA generated | PASS |
-| **2. Cross-Node Upstream Failure Cascade (5 services)** | **1** root-cause firing, **4** downstream suppressed (**80.0% noise reduction**), `ephemeral_workstation` silent | PASS |
-| **3. Log Size Bloat (0.568 MB > 0.5 MB) + Tail `ERROR`** | Tier 0 read-only alert fired; original log file **untouched** | PASS |
-| **4. Consecutive Remediation Failures -> Storm Guard** | Circuit breaker tripped **OPEN** at **3** attempts; blocked **3** subsequent retry cycles | PASS |
+| Benchmark Scenario | macOS Measured Result | ARM64 OpenWrt NAS (987 MB RAM) Measured Result | Status |
+|---|---|---|---|
+| **Control Plane RSS Footprint** | **27.09 MB** (`< 40 MB` budget) | **24.98 MB** (`< 40 MB` budget, ~2.5% of 987 MB RAM) | PASS |
+| **1. HTTP 500 Semantic Hang -> Tier 1 Self-Heal** | Wall MTTR **1.409s** (Incident MTTR **0.78s**), 2/2 probe verified, RCA generated | Wall MTTR **2.887s** (Incident MTTR **2.16s**), 2/2 probe verified, RCA generated | PASS |
+| **2. Cross-Node Upstream Failure Cascade (5 services)** | **1** root-cause firing, **4** downstream suppressed (**80.0% noise reduction**), `ephemeral_workstation` silent | **1** root-cause firing, **4** downstream suppressed (**80.0% noise reduction**), `ephemeral_workstation` silent | PASS |
+| **3. Log Size Bloat (0.568 MB > 0.5 MB) + Tail `ERROR`** | Tier 0 read-only alert fired; original log file **untouched** | Tier 0 read-only alert fired; original log file **untouched** | PASS |
+| **4. Consecutive Remediation Failures -> Storm Guard** | Circuit breaker tripped **OPEN** at **3** attempts; blocked **3** subsequent retry cycles | Circuit breaker tripped **OPEN** at **3** attempts; blocked **3** subsequent retry cycles | PASS |
 
 ## Security & Read-Only Boundary
 
