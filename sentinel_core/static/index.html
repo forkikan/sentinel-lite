@@ -51,6 +51,14 @@
   .trend-legend .lg{display:flex;align-items:center;gap:5px;}
   .trend-legend .sw{width:9px;height:9px;border-radius:2px;display:inline-block;flex:0 0 auto;}
   .trend-legend .lv{color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}
+  .log-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--border);}
+  .log-controls label{color:var(--muted);font-size:12px;display:flex;align-items:center;gap:6px;}
+  .log-controls select,.log-controls input{background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px;}
+  .log-controls input{min-width:180px;}
+  .log-box{max-height:260px;overflow:auto;padding:10px 14px;background:#0d1117;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}
+  .log-line{padding:1px 4px;border-radius:3px;}
+  .log-err{background:rgba(248,81,73,.15);color:#ffb4ae;}
+  .log-warn{background:rgba(210,153,34,.15);color:#e3b341;}
 </style>
 </head>
 <body>
@@ -59,7 +67,7 @@
   <div class="meta">
     <span id="updated">Loading...</span>
     <a href="/metrics" target="_blank" style="color:var(--accent);text-decoration:none;">/metrics</a>
-    <button onclick="refreshAll()">Refresh</button>
+    <button onclick="refreshAll();loadLogs()">Refresh</button>
   </div>
 </header>
 
@@ -114,6 +122,24 @@
       <div id="chart-avail" class="trend-chart"></div>
     </div>
   </div>
+</section>
+
+<section id="logs">
+  <h2>Logs (Read-Only Tail) <span class="mono" style="color:var(--muted)" id="log-meta">-</span></h2>
+  <div class="log-controls">
+    <label>watch_id <select id="log-watch" onchange="loadLogs()"></select></label>
+    <label>level
+      <select id="log-level" onchange="loadLogs()">
+        <option value="ALL">ALL</option>
+        <option value="ERROR">ERROR</option>
+        <option value="WARN">WARN</option>
+        <option value="INFO">INFO</option>
+      </select>
+    </label>
+    <input id="log-q" type="text" placeholder="keyword filter (case-insensitive)" onchange="loadLogs()" onkeydown="if(event.key==='Enter'){event.preventDefault();loadLogs();}">
+    <button onclick="loadLogs()">Refresh</button>
+  </div>
+  <div id="log-lines" class="log-box"><div class="empty">Loading logs...</div></div>
 </section>
 
 <div id="modal" class="modal-bg" onclick="if(event.target===this)closeModal()">
@@ -265,7 +291,54 @@ async function refreshAll(){
     banner.style.display = "block";
   }
 }
+async function loadLogs(){
+  const watchSel = document.getElementById("log-watch");
+  const box = document.getElementById("log-lines");
+  const level = document.getElementById("log-level").value;
+  const q = document.getElementById("log-q").value.trim();
+  const params = new URLSearchParams();
+  if (watchSel.value) params.set("watch_id", watchSel.value);
+  if (level) params.set("level", level);
+  if (q) params.set("q", q);
+  params.set("limit", "200");
+  try {
+    const r = await fetch("/api/logs/tail?" + params.toString());
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    const watches = d.watches || [];
+    const target = watchSel.value || d.watch_id || "";
+    watchSel.innerHTML = watches.map(w =>
+      `<option value="${esc(w.watch_id)}">${esc(w.watch_id)}${w.exists ? "" : " (missing)"}</option>`
+    ).join("");
+    if (target && watches.some(w => w.watch_id === target)) watchSel.value = target;
+    else if (d.watch_id) watchSel.value = d.watch_id;
+    const lines = d.lines || [];
+    if (!d.exists) {
+      const fb = d.fallback_summary;
+      box.innerHTML = `<div class="empty">Log file not available locally` +
+        (fb ? ` — latest metric: ${esc(fb.metric)} = ${esc(fb.value)}` : "") + `</div>`;
+    } else if (!lines.length) {
+      box.innerHTML = `<div class="empty">No matching log lines</div>`;
+    } else {
+      box.innerHTML = lines.map(ln => {
+        const s = String(ln);
+        let cls = "";
+        if (/error|critical|traceback|exception/i.test(s)) cls = "log-err";
+        else if (/warn/i.test(s)) cls = "log-warn";
+        return `<div class="log-line ${cls}">${esc(s)}</div>`;
+      }).join("");
+      box.scrollTop = box.scrollHeight;
+    }
+    document.getElementById("log-meta").textContent =
+      `${lines.length} / ${d.matched_count ?? lines.length} lines` +
+      (d.truncated ? " · truncated (last 64 KB)" : "") +
+      (d.exists ? ` · ${Number(d.size_mb || 0).toFixed(2)} MB` : "");
+  } catch (err) {
+    box.innerHTML = `<div class="empty">Failed to load logs: ${esc(err.message)}</div>`;
+  }
+}
 refreshAll();
+loadLogs();
 setInterval(refreshAll, 5000);
 </script>
 </body>

@@ -321,6 +321,125 @@ class ControlPlane:
             "availability_pct": sorted(avail_map.values(), key=lambda s: s["series_id"]),
         }
 
+    _LOG_LEVEL_TOKENS: Dict[str, Tuple[str, ...]] = {
+        "ERROR": ("error", "critical", "traceback", "exception"),
+        "WARN": ("warn", "warning"),
+        "INFO": ("info",),
+    }
+
+    def get_logs_tail(
+        self,
+        watch_id: Optional[str] = None,
+        query: str = "",
+        level: str = "",
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        """Read-only whitelisted bounded log tail (last 65536 bytes, whitespace-safe)."""
+        watches_cfg = {w.watch_id: w for w in self.config.log_watches}
+        watches_info: List[Dict[str, Any]] = []
+        for w in self.config.log_watches:
+            p = Path(w.path)
+            try:
+                ex, sz = p.exists(), (p.stat().st_size / (1024.0 * 1024.0) if p.exists() else 0.0)
+            except OSError:
+                ex, sz = False, 0.0
+            watches_info.append({
+                "watch_id": w.watch_id,
+                "node_id": w.node_id,
+                "service_id": w.service_id,
+                "exists": bool(ex),
+                "size_mb": round(float(sz), 3),
+            })
+
+        if not watch_id:
+            if not watches_cfg:
+                return {
+                    "watch_id": None,
+                    "watches": [],
+                    "exists": False,
+                    "size_mb": 0.0,
+                    "truncated": False,
+                    "matched_count": 0,
+                    "lines": [],
+                    "fallback_summary": None,
+                }
+            watch_id = next(iter(watches_cfg))
+        if watch_id not in watches_cfg:
+            raise ValueError("unknown watch_id")
+        watch = watches_cfg[watch_id]
+
+        try:
+            lim = int(limit)
+        except (TypeError, ValueError):
+            lim = 100
+        lim = max(1, min(500, lim))
+
+        p = Path(watch.path)
+        exists = p.exists()
+        size_bytes = 0
+        try:
+            if exists:
+                size_bytes = p.stat().st_size
+        except OSError:
+            exists = False
+        size_mb = round(size_bytes / (1024.0 * 1024.0), 3)
+        truncated = size_bytes > 65536
+
+        lines: List[str] = []
+        matched_count = 0
+        if exists:
+            try:
+                with open(p, "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    total = f.tell()
+                    f.seek(max(0, total - 65536))
+                    chunk = f.read(65536).decode("utf-8", errors="replace")
+                raw_lines = chunk.splitlines()
+            except OSError:
+                raw_lines = []
+            lvl = str(level or "").strip().upper()
+            tokens = self._LOG_LEVEL_TOKENS.get(lvl)
+            q = str(query or "").strip().lower()
+            matched: List[str] = []
+            for ln in raw_lines:
+                low = ln.lower()
+                if tokens and not any(tok in low for tok in tokens):
+                    continue
+                if q and q not in low:
+                    continue
+                matched.append(ln)
+            matched_count = len(matched)
+            lines = matched[-lim:]
+
+        fallback_summary: Optional[Dict[str, Any]] = None
+        if not exists:
+            candidates = [
+                row for row in self.storage.latest_metrics()
+                if row.get("service_id") == watch.service_id
+                and row.get("metric") in ("log_size_mb", "log_tail_errors")
+            ]
+            if candidates:
+                latest = max(candidates, key=lambda r: float(r.get("ts", 0.0)))
+                fallback_summary = {
+                    "ts": latest.get("ts"),
+                    "node_id": latest.get("node_id"),
+                    "service_id": latest.get("service_id"),
+                    "metric": latest.get("metric"),
+                    "value": latest.get("value"),
+                    "detail": latest.get("detail", ""),
+                }
+
+        return {
+            "watch_id": watch.watch_id,
+            "watches": watches_info,
+            "exists": bool(exists),
+            "size_mb": size_mb,
+            "truncated": bool(truncated),
+            "matched_count": matched_count,
+            "lines": lines,
+            "fallback_summary": fallback_summary,
+        }
+
     def status_snapshot(self) -> Dict[str, Any]:
         return {
             "nodes": self.storage.list_nodes(),
@@ -375,6 +494,19 @@ class ControlPlane:
                 elif parsed.path == "/api/metrics/series":
                     win = parse_qs(parsed.query).get("window", ["1h"])[0]
                     self._json(200, cp.get_metrics_series(win))
+                elif parsed.path == "/api/logs/tail":
+                    qs = parse_qs(parsed.query)
+                    wid = qs.get("watch_id", [None])[0]
+                    qstr = qs.get("q", [""])[0]
+                    lvl = qs.get("level", ["ALL"])[0]
+                    try:
+                        lim = int(qs.get("limit", ["100"])[0])
+                    except (TypeError, ValueError):
+                        lim = 100
+                    try:
+                        self._json(200, cp.get_logs_tail(watch_id=wid, query=qstr, level=lvl, limit=lim))
+                    except ValueError:
+                        self._json(404, {"error": "unknown watch_id"})
                 elif parsed.path == "/metrics":
                     self._send(200, cp.render_prometheus_metrics().encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
                 else:

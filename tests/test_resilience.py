@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from sentinel_core.chaos import _free_port
@@ -339,6 +340,155 @@ class TestResilienceAndConcurrency(unittest.TestCase):
             self.assertIn("chart-host", html)
             self.assertIn("chart-latency", html)
             self.assertIn("chart-avail", html)
+            self.assertNotIn("<script src", html)
+        finally:
+            cp.stop_http()
+            cp.storage.close()
+
+
+    def test_logs_tail_endpoint_filters_limit_and_hides_path(self) -> None:
+        """Whitelisted /api/logs/tail filters by level/q/limit and never leaks file paths."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "svc.log"
+            log_path.write_text(
+                "\n".join([
+                    "2026-01-01 INFO boot ok",
+                    "2026-01-01 ERROR db timeout alpha",
+                    "2026-01-01 WARN slow query",
+                    "2026-01-01 ERROR disk full beta",
+                    "2026-01-01 CRITICAL crash gamma",
+                    "2026-01-01 ERROR db timeout delta",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            port = _free_port()
+            cfg = SentinelConfig(
+                server_host="127.0.0.1",
+                server_port=port,
+                db_path=":memory:",
+                log_watches=[LogWatchConfig("svc-log", "n1", "svc", str(log_path))],
+            )
+            cp = ControlPlane(cfg, Storage(":memory:"))
+            httpd = cp.start_http(eval_interval_sec=60.0)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                url = f"http://127.0.0.1:{port}/api/logs/tail?watch_id=svc-log&level=ERROR&q=db&limit=1"
+                with urllib.request.urlopen(url, timeout=2) as r:
+                    self.assertEqual(r.getcode(), 200)
+                    raw = r.read().decode("utf-8")
+                    data = json.loads(raw)
+                self.assertEqual(data["watch_id"], "svc-log")
+                self.assertTrue(data["exists"])
+                self.assertFalse(data["truncated"])
+                self.assertEqual(data["matched_count"], 2)
+                self.assertEqual(len(data["lines"]), 1)
+                self.assertIn("delta", data["lines"][0])
+                self.assertEqual(len(data["watches"]), 1)
+                self.assertEqual(data["watches"][0]["watch_id"], "svc-log")
+                self.assertNotIn(str(log_path), raw)
+                self.assertNotIn('"path"', raw)
+
+                # Default watch_id when omitted -> first configured watch
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/logs/tail?level=WARN", timeout=2) as r:
+                    dflt = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(dflt["watch_id"], "svc-log")
+                self.assertEqual(len(dflt["lines"]), 1)
+                self.assertIn("slow query", dflt["lines"][0])
+
+                # Clamp limit above 500 and below 1
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/logs/tail?limit=9999", timeout=2) as r:
+                    clamped = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(clamped["lines"]), 6)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/logs/tail?limit=0", timeout=2) as r:
+                    clamped_low = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(clamped_low["lines"]), 1)
+            finally:
+                cp.stop_http()
+                cp.storage.close()
+
+    def test_logs_tail_rejects_unknown_and_traversal_watch_id(self) -> None:
+        """Unknown or path-traversal watch_id returns HTTP 404 without reading arbitrary files."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "svc.log"
+            log_path.write_text("INFO ok\n", encoding="utf-8")
+            port = _free_port()
+            cfg = SentinelConfig(
+                server_host="127.0.0.1",
+                server_port=port,
+                db_path=":memory:",
+                log_watches=[LogWatchConfig("svc-log", "n1", "svc", str(log_path))],
+            )
+            cp = ControlPlane(cfg, Storage(":memory:"))
+            httpd = cp.start_http(eval_interval_sec=60.0)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                for bad in ("../../etc/passwd", "does-not-exist", str(log_path)):
+                    req = f"http://127.0.0.1:{port}/api/logs/tail?watch_id=" + urllib.parse.quote(bad, safe="")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req, timeout=2)
+                    self.assertEqual(ctx.exception.code, 404)
+                    body = json.loads(ctx.exception.read().decode("utf-8"))
+                    self.assertEqual(body, {"error": "unknown watch_id"})
+            finally:
+                cp.stop_http()
+                cp.storage.close()
+
+    def test_logs_tail_bounded_read_on_large_file(self) -> None:
+        """A >100 KB log file is tail-read in bounded 64 KB chunks with truncated=True."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "big.log"
+            lines = [f"INFO filler line {i:05d} " + ("x" * 60) for i in range(1600)]
+            lines.append("ERROR final tail marker")
+            log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.assertGreater(log_path.stat().st_size, 100 * 1024)
+            cfg = SentinelConfig(
+                db_path=":memory:",
+                log_watches=[LogWatchConfig("big-log", "n1", "svc", str(log_path))],
+            )
+            cp = ControlPlane(cfg, Storage(":memory:"))
+            try:
+                data = cp.get_logs_tail(watch_id="big-log", limit=500)
+                self.assertTrue(data["truncated"])
+                self.assertTrue(data["exists"])
+                self.assertEqual(len(data["lines"]), 500)
+                self.assertEqual(data["lines"][-1], "ERROR final tail marker")
+                self.assertNotIn(lines[0], data["lines"])
+                self.assertGreater(data["size_mb"], 0.1)
+
+                # Empty whitelist degrades gracefully to empty arrays
+                cp_empty = ControlPlane(SentinelConfig(db_path=":memory:"), Storage(":memory:"))
+                try:
+                    empty = cp_empty.get_logs_tail()
+                    self.assertEqual(empty["watches"], [])
+                    self.assertEqual(empty["lines"], [])
+                    self.assertIsNone(empty["fallback_summary"])
+                finally:
+                    cp_empty.storage.close()
+            finally:
+                cp.storage.close()
+
+    def test_log_viewer_ui_elements_and_hook(self) -> None:
+        """GET / serves the lightweight Log Viewer panel wired to /api/logs/tail."""
+        port = _free_port()
+        cfg = SentinelConfig(server_host="127.0.0.1", server_port=port, db_path=":memory:")
+        cp = ControlPlane(cfg, Storage(":memory:"))
+        httpd = cp.start_http(eval_interval_sec=60.0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as r:
+                html = r.read().decode("utf-8")
+            for needle in (
+                "Logs (Read-Only Tail)",
+                "/api/logs/tail",
+                'id="log-watch"',
+                'id="log-level"',
+                'id="log-q"',
+                'id="log-lines"',
+                "log-err",
+                "log-warn",
+                "max-height:260px",
+            ):
+                self.assertIn(needle, html)
             self.assertNotIn("<script src", html)
         finally:
             cp.stop_http()

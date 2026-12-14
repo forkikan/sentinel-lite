@@ -1,6 +1,6 @@
 # 架构设计复盘与工程 FAQ（Architecture & Design FAQ）
 
-> 本文档记录 `sentinel-lite` 在低内存边缘节点（如 987 MB RAM ARM64 OpenWrt NAS / Python 3.10.7）与 macOS 工作站（Python 3.9.6）异构环境下的核心架构取舍、韧性验证方法与演进边界。所有基准数据均可通过 `python3 -m unittest discover -s tests -t . -v`（20/20）与 `python3 sentinel.py chaos --json` 一键复现。
+> 本文档记录 `sentinel-lite` 在低内存边缘节点（如 987 MB RAM ARM64 OpenWrt NAS / Python 3.10.7）与 macOS 工作站（Python 3.9.6）异构环境下的核心架构取舍、韧性验证方法与演进边界。所有基准数据均可通过 `python3 -m unittest discover -s tests -t . -v`（24/24）与 `python3 sentinel.py chaos --json` 一键复现。
 
 ---
 
@@ -68,7 +68,7 @@
 
 ## 6. 持续验证与质量门禁
 
-- **多版本矩阵 CI（`.github/workflows/ci.yml`）**：每次推送与 PR 自动在 **Python 3.9 / 3.10 / 3.12** 上运行全部 **20 项单元测试**（含并发、断连重连、畸形 HTTP 400/404、非 UTF-8 日志、飞书/Lark Webhook 格式化、SQLite 分桶降采样与 SVG 看板校验）。
+- **多版本矩阵 CI（`.github/workflows/ci.yml`）**：每次推送与 PR 自动在 **Python 3.9 / 3.10 / 3.12** 上运行全部 **24 项单元测试**（含并发、断连重连、畸形 HTTP 400/404、非 UTF-8 日志、飞书/Lark Webhook 格式化、SQLite 分桶降采样、SVG 看板、只读日志尾部过滤/白名单/有界读取/前端校验）。
 - **自动化混沌基准门禁**：CI 直接执行 `python3 sentinel.py chaos --json`，对 RSS 占用（`< 40 MB`）、语义假死自愈、80% 告警降噪、日志零修改、断路器防风暴逐项断言，防止后续迭代引入内存膨胀或逻辑退化。
 - **配置与权限隔离**：公开仓库仅保留脱敏模板 `configs/local_example.json`；真实内网配置 `configs/local.json`、`*.db` 与 `.sentinel_state/` 均由 `.gitignore` 强拦截，并在 `docs/RUNBOOK.md` 中沉淀了标准值班 SOP。
 
@@ -76,20 +76,44 @@
 
 ## 7. 三层可观测性阶梯（Three-Tier Observability Ladder）
 
-按资源预算与查询需求逐级选择，三层共用同一 `/metrics` 端点，不需要改造采集侧：
+按资源预算与查询需求逐级选择，三层共用同一 `/metrics` 端点，并对称提供日志能力（第一层只读日志尾部，第二层 VictoriaLogs + Fluent Bit，第三层 ELK/Loki）：
 
-| 层级 | 技术栈 | 运行期内存（RSS） | 适用场景 |
+| 层级 | 指标 + 日志技术栈 | 运行期内存（RSS） | 适用场景 |
 |---|---|---|---|
-| **1. 内置零依赖** | `sentinel-lite` SQLite 分桶降采样 + 单文件内联 SVG 趋势看板（`GET /`，1h/6h/24h） | 实测约 25 MB（ARM64 OpenWrt NAS 24.98 MB） | 1 GB 级边缘节点、断网内网、值班现场快速排障 |
-| **2. 轻量级** | `deploy/docker-compose.vm.yml`：VictoriaMetrics 单节点 + `vmui`（15s 抓取、7 天留存、30% 内存上限） | 约 40 MB | 单节点 NAS/家庭实验室，需要 MetricsQL 与更灵活趋势查询，同时保持极简运维 |
-| **3. 企业级** | 根目录 `docker-compose.yml`（保持不变）：Prometheus + Grafana 预置面板 | 数百 MB 以上 | 多节点生产环境、长期存储、已有 Grafana/Alertmanager 体系 |
+| **1. 内置零依赖** | **指标：** `sentinel-lite` SQLite 分桶降采样 + 单文件内联 SVG 趋势看板（`GET /`，1h/6h/24h）；**日志：** 白名单只读日志尾部 API（`/api/logs/tail`，仅读末尾 64 KB）+ 页内日志查看器 | 实测约 25 MB（ARM64 OpenWrt NAS 24.98 MB） | 1 GB 级边缘节点、断网内网、值班现场快速排障（不做全量日志入库） |
+| **2. 轻量级** | `deploy/docker-compose.vm.yml`：VictoriaMetrics 单节点 + `vmui`（15s 抓取、7 天留存、30% 内存上限）；VictoriaLogs（7 天留存、30% 内存上限）+ Fluent Bit 边缘采集（SQLite 状态库、10MB 背压） | 合计约 100 MB | 单节点 NAS/家庭实验室，需要 MetricsQL 与集中日志检索且运维极简 |
+| **3. 企业级** | 根目录 `docker-compose.yml`（保持不变）：Prometheus + Grafana 预置面板；ELK 或 Loki 栈承载长期全文日志检索 | 数百 MB 以上 | 多节点生产环境、长期存储、已有 Grafana/Alertmanager/ELK 体系 |
 
 ```bash
-# 第二层轻量 VictoriaMetrics 快速启动
+# 第二层轻量 VictoriaMetrics + VictoriaLogs + Fluent Bit 快速启动
 docker compose -f deploy/docker-compose.vm.yml up -d
 # Sentinel 看板: http://127.0.0.1:8799/
 # vmui:          http://127.0.0.1:8428/vmui
+# VictoriaLogs:  http://127.0.0.1:9428/
 ```
 
 - 第一层内置看板通过 `GET /api/metrics/series?window=1h|6h|24h` 在 SQLite 侧完成 `GROUP BY` 分桶求均值并按序列截断至最近 120 个桶，纯内联 SVG `polyline` 渲染，零 CDN/JS 依赖，空库时展示友好空态。
+- 第一层日志查看器通过 `GET /api/logs/tail` 提供只读尾部能力：仅接受 `config.log_watches` 白名单内的 `watch_id`，以二进制模式 `seek` 最多读取末尾 64 KB，支持 `level`（ERROR/WARN/INFO）、`q` 关键字过滤与 `limit`（1..500）截断，响应绝不暴露服务器文件路径；本地文件缺失时回退展示最新日志指标摘要。
 - 第二层编排在 `deploy/` 目录下独立维护，根目录企业级参考编排保持原样；如需更强查询能力可无缝升级到第三层。
+
+---
+
+## 8. 为什么 `sentinel-lite` 不重造 ELK / 全文检索引擎？Tier 2 日志管线如何兜底？
+
+**定位原则：边缘控制面只做“轻量只读取证”，全量日志存储与 FTS 交给专用组件，避免把 40 MB 的常驻预算拖垮。**
+
+1. **为什么不自研 ELK/FTS**：
+   - 全量日志入库、倒排索引构建、分片与压缩存储会带来数倍于原始日志的磁盘写放大与常驻内存开销，与 1 GB 内存边缘节点及“< 40 MB RSS、不做全量日志入库”的硬约束直接冲突。
+   - `sentinel-lite` 只需回答“最近 64 KB 里有没有异常、现场长什么样”，因此采用白名单只读尾部 API + 浏览器端关键字/级别过滤即可，无需引入索引进程或额外的数据库文件。
+2. **ELK vs Loki vs VictoriaLogs 取舍对比**：
+
+   | 方案 | 索引模型 | 资源开销 | 优势 | 代价 / 适用性 |
+   |---|---|---|---|---|
+   | **ELK (Elasticsearch)** | 全文倒排索引 | 高（JVM 堆内存与磁盘占用大） | 复杂全文检索、聚合分析成熟 | 对边缘节点过重；适合第三层企业级已有体系 |
+   | **Loki** | 仅索引标签（labels），日志内容分块压缩存储 | 中低（依赖对象存储/本地磁盘） | 与 Grafana 生态无缝、运维相对简单 | 标签设计不当会放大基数；全文检索能力弱于 ELK |
+   | **VictoriaLogs** | 轻量流式存储 + 按需检索（无重型倒排索引） | 低（单二进制，可设 `-memory.allowedPercent=30`） | 与 VictoriaMetrics 风格一致、部署简单、压缩比高 | 生态成熟度不及 ELK；非常适合第二层单节点 NAS/家庭实验室 |
+
+3. **Tier 2 Fluent Bit 关键工程细节（`deploy/fluent-bit.conf`）**：
+   - **inode / logrotate 处理**：`tail` 输入插件使用持久化 SQLite 数据库 `DB /var/lib/fluent-bit/tail.db`（配合 `DB.Sync Normal` 与独立命名卷挂载），记录每个文件的 inode 与偏移量；`Refresh_Interval 10` 周期重扫目录，文件被 `logrotate` 轮转或重建后能依据 inode 变化切换到新文件，容器重启后也能从断点续采，避免重复或漏采。
+   - **多行与超长行**：生产多行堆栈可通过 `multiline.parser`（如 `docker`/`go`/自定义 Java 栈）聚合后再发送，避免堆栈被拆散；对异常超长行启用 `Skip_Long_Lines On`，直接丢弃超限行而不是让单行撑爆缓冲区，配合 `Mem_Buf_Limit 10MB` 保证缓冲区有界。
+   - **背压（Backpressure）保护**：`Mem_Buf_Limit 10MB` 限制输入插件内存缓冲上限；当 VictoriaLogs 短暂不可达或消费变慢时，Fluent Bit 暂停读取新数据而非无限堆积内存，待下游恢复后继续发送，从而保护边缘节点不被日志洪峰拖垮；同时输出端使用 `Compress gzip` 降低网络与存储开销。

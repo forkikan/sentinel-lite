@@ -22,3 +22,23 @@ services:
       - "8428:8428"
     depends_on:
       - sentinel-server
+
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.15.0-victorialogs
+    command:
+      - "-retentionPeriod=7d"
+      - "-memory.allowedPercent=30"
+    ports:
+      - "9428:9428"
+
+  fluent-bit:
+    image: fluent/fluent-bit:3.2
+    volumes:
+      - ./fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - ./logs:/var/log/sentinel:ro
+      - fluent-bit-db:/var/lib/fluent-bit
+    depends_on:
+      - victorialogs
+
+volumes:
+  fluent-bit-db:
