@@ -1,0 +1,17 @@
+[Unit]
+Description=Sentinel-Lite SRE Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sentinel
+WorkingDirectory=/opt/sentinel-lite
+ExecStart=/usr/bin/python3 /opt/sentinel-lite/sentinel.py server --config /opt/sentinel-lite/configs/local.json --host 127.0.0.1 --port 8799
+Restart=on-failure
+RestartSec=5s
+MemoryMax=80M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

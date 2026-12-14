@@ -32,7 +32,7 @@ We explicitly avoid reinventing OS-native or heavyweight tools so total runtime 
 | **Time-Series DB** | No custom `metrics_1m` rollup engine or TSDB | Lean SQLite WAL + 7-day TTL pruning + `/metrics` for external Prometheus |
 | **Log Pipeline** | No inode/offset tailer, fingerprint DB, or custom log rotation | Read-only file size check + last-N-lines error keyword alerting (leave rotation to host `logrotate`) |
 | **Process Liveness** | No PID/`pgrep` daemon supervision | Leave process keepalive to `launchd`/`procd`/`systemd`; catch **HTTP 500 / timeout semantic hangs** where the PID is alive |
-| **Web UI** | No embedded HTML dashboard | Headless JSON API + Prometheus `/metrics` + CLI |
+| **Web UI** | No React/Node frontend build chain or custom charting engine | Optional zero-dep single-file status page (`GET /`) over `/api/status` + pre-provisioned Prometheus/Grafana stack |
 | **Workstation Noise** | No false paging when laptops sleep | `ephemeral_workstation` role goes silent (`ephemeral_offline`) on heartbeat timeout; `always_on` nodes alert & suppress children |
 
 ## Quick Start
@@ -60,6 +60,7 @@ python3 sentinel.py rca --config config.example.json --service api-gateway --no-
 
 | Method & Path | Description |
 |---|---|
+| `GET /` | Zero-dependency single-file live SRE status page (polls `/api/status`) |
 | `GET /health` | Control Plane liveness JSON |
 | `GET /api/status` | Nodes, latest SLO evaluations, circuit breaker states, recent remediations |
 | `GET /api/alerts?active=1` | Active firing alerts (or all alerts without `active=1`) |
@@ -90,9 +91,25 @@ sentinel_circuit_breaker_open{service_id="payment-api"} 0
 1. **Deterministic Mode (Default, Offline)**: Assembles incident window, measured MTTR, suppressed downstream blast radius, probe availability/latency, host memory, recent error log tail, remediation timeline, and recent `git log` commits.
 2. **Optional LLM Mode**: Configure `llm_api_base` + `llm_model` and export `SENTINEL_LLM_API_KEY` (OpenAI-compatible `/chat/completions`) to append a concise Root Cause Hypothesis & Prevention section. Falls back gracefully to deterministic output on any error.
 
+## Cloud-Native & Edge Deployment
+
+### 1. Docker Compose (Control Plane + Agent + Prometheus + Grafana)
+```bash
+docker compose up --build
+# Status UI:  http://127.0.0.1:8799/
+# Prometheus: http://127.0.0.1:9090/
+# Grafana:    http://127.0.0.1:3000/ (anonymous viewer enabled, Sentinel-Lite dashboard pre-provisioned)
+```
+
+### 2. Edge Node Daemons (OpenWrt `procd` / Linux `systemd`)
+- **OpenWrt NAS**: See [`deploy/openwrt/sentinel-lite.init`](deploy/openwrt/sentinel-lite.init) (`procd` respawn + boot autostart).
+- **Linux (`systemd`)**: See [`deploy/systemd/sentinel-lite.service`](deploy/systemd/sentinel-lite.service) (`MemoryMax=80M`).
+- **Webhooks**: `webhook_url` automatically formats payloads for **Feishu / Lark** (`open.feishu.cn` / `open.larksuite.com`) and generic Slack-style `{"text": ...}` webhooks.
+- **On-Call Runbook**: See [`docs/RUNBOOK.md`](docs/RUNBOOK.md) for circuit-breaker reset, cascade triage, LogWatch, and SQLite backup SOPs.
+
 ## Verified Chaos Benchmark Results
 
-Verified across both **macOS workstation** (Python 3.9.6 & 3.10.19) and **real ARM64 OpenWrt NAS** (RK3328 aarch64, musl 1.2.5, Python 3.10.7, 987 MB RAM) using `python3 -m unittest discover -s tests -t . -v` (**11/11 passed** on all targets; `10.869s` on ARM64 NAS) and `python3 sentinel.py chaos --json`:
+Verified across both **macOS workstation** (Python 3.9.6 & 3.10.19) and **real ARM64 OpenWrt NAS** (RK3328 aarch64, musl 1.2.5, Python 3.10.7, 987 MB RAM) using `python3 -m unittest discover -s tests -t . -v` (**17/17 passed** including SQLite WAL concurrency, disconnect/reconnect, malformed HTTP, and Feishu webhook resilience tests; CI runs Python 3.9 / 3.10 / 3.12 matrix) and `python3 sentinel.py chaos --json`:
 
 | Benchmark Scenario | macOS Measured Result | ARM64 OpenWrt NAS (987 MB RAM) Measured Result | Status |
 |---|---|---|---|

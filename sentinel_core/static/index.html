@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sentinel-Lite SRE Control Plane</title>
+<style>
+  :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--accent:#58a6ff;}
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:20px;max-width:1200px;margin:0 auto;}
+  header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding-bottom:16px;border-bottom:1px solid var(--border);margin-bottom:20px;}
+  h1{font-size:20px;font-weight:600;display:flex;align-items:center;gap:10px;}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--ok);display:inline-block;box-shadow:0 0 8px var(--ok);}
+  .dot.err{background:var(--bad);box-shadow:0 0 8px var(--bad);}
+  .meta{color:var(--muted);font-size:12px;display:flex;align-items:center;gap:12px;}
+  button{background:#21262d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;}
+  button:hover{border-color:var(--accent);color:var(--accent);}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:20px;}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px 16px;}
+  .card .label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.4px;}
+  .card .val{font-size:26px;font-weight:700;margin-top:4px;}
+  .c-ok{color:var(--ok);}.c-warn{color:var(--warn);}.c-bad{color:var(--bad);}.c-accent{color:var(--accent);}
+  section{background:var(--panel);border:1px solid var(--border);border-radius:8px;margin-bottom:18px;overflow:hidden;}
+  section h2{font-size:14px;font-weight:600;padding:12px 16px;border-bottom:1px solid var(--border);background:#1c2128;display:flex;justify-content:space-between;}
+  .table-wrap{overflow-x:auto;}
+  table{width:100%;border-collapse:collapse;font-size:13px;}
+  th,td{text-align:left;padding:9px 14px;border-bottom:1px solid var(--border);white-space:nowrap;}
+  th{color:var(--muted);font-weight:500;font-size:12px;}
+  tr:last-child td{border-bottom:none;}
+  .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;text-transform:uppercase;}
+  .b-ok{background:rgba(63,185,80,.15);color:var(--ok);border:1px solid rgba(63,185,80,.4);}
+  .b-warn{background:rgba(210,153,34,.15);color:var(--warn);border:1px solid rgba(210,153,34,.4);}
+  .b-bad{background:rgba(248,81,73,.15);color:var(--bad);border:1px solid rgba(248,81,73,.4);}
+  .b-muted{background:rgba(139,148,158,.15);color:var(--muted);border:1px solid rgba(139,148,158,.3);}
+  .empty{padding:18px;text-align:center;color:var(--muted);font-size:13px;}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;}
+  #banner{display:none;background:rgba(248,81,73,.12);border:1px solid var(--bad);color:var(--bad);padding:10px 14px;border-radius:6px;margin-bottom:16px;font-size:13px;}
+  .modal-bg{display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);align-items:center;justify-content:center;padding:20px;z-index:10;}
+  .modal-bg.open{display:flex;}
+  .modal{background:var(--panel);border:1px solid var(--border);border-radius:8px;max-width:780px;width:100%;max-height:80vh;display:flex;flex-direction:column;}
+  .modal-hd{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid var(--border);}
+  .modal pre{padding:16px;overflow:auto;white-space:pre-wrap;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--text);}
+</style>
+</head>
+<body>
+<header>
+  <h1><span id="dot" class="dot"></span>Sentinel-Lite SRE Control Plane</h1>
+  <div class="meta">
+    <span id="updated">Loading...</span>
+    <a href="/metrics" target="_blank" style="color:var(--accent);text-decoration:none;">/metrics</a>
+    <button onclick="refreshAll()">Refresh</button>
+  </div>
+</header>
+
+<div id="banner"></div>
+
+<div class="kpis">
+  <div class="card"><div class="label">Nodes Online</div><div id="kpi-nodes" class="val c-ok">0</div></div>
+  <div class="card"><div class="label">Firing Alerts</div><div id="kpi-firing" class="val c-bad">0</div></div>
+  <div class="card"><div class="label">Suppressed Alerts</div><div id="kpi-supp" class="val c-warn">0</div></div>
+  <div class="card"><div class="label">Open Breakers</div><div id="kpi-open" class="val c-accent">0</div></div>
+</div>
+
+<section>
+  <h2>Nodes <span class="mono" style="color:var(--muted)" id="nodes-cnt">0</span></h2>
+  <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Role</th><th>Status</th><th>Last Seen</th></tr></thead><tbody id="tb-nodes"></tbody></table></div>
+</section>
+
+<section>
+  <h2>Service SLO &amp; Circuit Breakers <span class="mono" style="color:var(--muted)" id="evals-cnt">0</span></h2>
+  <div class="table-wrap"><table><thead><tr><th>Service</th><th>Node</th><th>Status</th><th>Burn 5m / 60m</th><th>Breaker</th><th>Reason / Detail</th><th>Actions</th></tr></thead><tbody id="tb-evals"></tbody></table></div>
+</section>
+
+<section>
+  <h2>Recent Remediations <span class="mono" style="color:var(--muted)" id="rems-cnt">0</span></h2>
+  <div class="table-wrap"><table><thead><tr><th>Time</th><th>Service</th><th>Node</th><th>Tier</th><th>Action</th><th>Outcome</th></tr></thead><tbody id="tb-rems"></tbody></table></div>
+</section>
+
+<section>
+  <h2>Active Alerts &amp; Incidents <span class="mono" style="color:var(--muted)" id="inc-cnt">0</span></h2>
+  <div class="table-wrap"><table><thead><tr><th>Incident ID</th><th>Service</th><th>Status</th><th>MTTR (s)</th><th>Trigger</th></tr></thead><tbody id="tb-inc"></tbody></table></div>
+</section>
+
+<div id="modal" class="modal-bg" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <div class="modal-hd"><strong id="modal-title">Incident RCA</strong><button onclick="closeModal()">Close</button></div>
+    <pre id="modal-body"></pre>
+  </div>
+</div>
+
+<script>
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtTs = ts => ts ? new Date(ts * 1000).toLocaleString() : "-";
+function badge(status){
+  const s = String(status || "unknown").toLowerCase();
+  const cls = (s==="online"||s==="healthy"||s==="closed"||s==="succeeded"||s==="resolved") ? "b-ok"
+    : (s==="suppressed"||s==="half_open"||s==="awaiting_human"||s==="cooldown_skip") ? "b-warn"
+    : (s==="firing"||s==="open"||s==="offline"||s==="failed") ? "b-bad" : "b-muted";
+  return `<span class="badge ${cls}">${esc(status)}</span>`;
+}
+function closeModal(){ document.getElementById("modal").classList.remove("open"); }
+async function resetBreaker(svc){
+  await fetch("/api/breaker/reset",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({service_id:svc})});
+  refreshAll();
+}
+async function viewRca(svc){
+  const r = await fetch("/api/rca/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({service_id:svc})});
+  const d = await r.json();
+  document.getElementById("modal-title").textContent = "Incident RCA: " + svc;
+  document.getElementById("modal-body").textContent = d.rca_markdown || "(empty)";
+  document.getElementById("modal").classList.add("open");
+}
+async function refreshAll(){
+  const dot = document.getElementById("dot");
+  const banner = document.getElementById("banner");
+  try {
+    const [stR, alR, inR] = await Promise.all([fetch("/api/status"), fetch("/api/alerts?active=1"), fetch("/api/incidents")]);
+    if (!stR.ok) throw new Error("HTTP " + stR.status);
+    const st = await stR.json();
+    const inc = inR.ok ? (await inR.json()).incidents || [] : [];
+    const nodes = st.nodes || [], evals = st.evaluations || [], breakers = st.breakers || {}, rems = st.remediations || [];
+    dot.classList.remove("err");
+    banner.style.display = "none";
+    document.getElementById("updated").textContent = "Updated " + new Date().toLocaleTimeString();
+
+    document.getElementById("kpi-nodes").textContent = nodes.filter(n => n.status === "online").length + " / " + nodes.length;
+    document.getElementById("kpi-firing").textContent = evals.filter(e => e.status === "firing").length;
+    document.getElementById("kpi-supp").textContent = evals.filter(e => e.status === "suppressed").length;
+    document.getElementById("kpi-open").textContent = Object.values(breakers).filter(v => v === "OPEN").length;
+
+    document.getElementById("nodes-cnt").textContent = nodes.length;
+    document.getElementById("tb-nodes").innerHTML = nodes.length ? nodes.map(n =>
+      `<tr><td class="mono">${esc(n.node_id)}</td><td>${esc(n.role)}</td><td>${badge(n.status)}</td><td class="mono">${esc(fmtTs(n.last_seen_ts))}</td></tr>`
+    ).join("") : `<tr><td colspan="4" class="empty">No nodes reported yet</td></tr>`;
+
+    document.getElementById("evals-cnt").textContent = evals.length;
+    document.getElementById("tb-evals").innerHTML = evals.length ? evals.map(e => {
+      const br = breakers[e.service_id] || "CLOSED";
+      const detail = e.suppressed_by ? "suppressed by " + e.suppressed_by : (e.reason || "-");
+      return `<tr><td class="mono">${esc(e.service_id)}</td><td class="mono">${esc(e.node_id)}</td><td>${badge(e.status)}</td>` +
+        `<td class="mono">${Number(e.burn_rate_5m||0).toFixed(2)} / ${Number(e.burn_rate_60m||0).toFixed(2)}</td>` +
+        `<td>${badge(br)}</td><td class="mono">${esc(detail)}</td>` +
+        `<td><button onclick="resetBreaker('${esc(e.service_id)}')">Reset</button> <button onclick="viewRca('${esc(e.service_id)}')">RCA</button></td></tr>`;
+    }).join("") : `<tr><td colspan="7" class="empty">Waiting for first SLO evaluation cycle</td></tr>`;
+
+    document.getElementById("rems-cnt").textContent = rems.length;
+    document.getElementById("tb-rems").innerHTML = rems.length ? rems.map(r =>
+      `<tr><td class="mono">${esc(fmtTs(r.ts))}</td><td class="mono">${esc(r.service_id)}</td><td class="mono">${esc(r.node_id)}</td>` +
+      `<td>T${esc(r.tier)}</td><td class="mono">${esc(r.action)}</td><td>${badge(r.outcome)}</td></tr>`
+    ).join("") : `<tr><td colspan="6" class="empty">No remediation actions recorded</td></tr>`;
+
+    document.getElementById("inc-cnt").textContent = inc.length;
+    document.getElementById("tb-inc").innerHTML = inc.length ? inc.slice(0, 20).map(i =>
+      `<tr><td class="mono">${esc(i.incident_id)}</td><td class="mono">${esc(i.service_id)}</td><td>${badge(i.status)}</td>` +
+      `<td class="mono">${i.mttr_sec != null ? Number(i.mttr_sec).toFixed(2) : "-"}</td><td class="mono">${esc(i.trigger_rule)}</td></tr>`
+    ).join("") : `<tr><td colspan="5" class="empty">No incidents recorded</td></tr>`;
+  } catch (err) {
+    dot.classList.add("err");
+    banner.textContent = "Failed to poll control plane API: " + err.message;
+    banner.style.display = "block";
+  }
+}
+refreshAll();
+setInterval(refreshAll, 5000);
+</script>
+</body>
+</html>

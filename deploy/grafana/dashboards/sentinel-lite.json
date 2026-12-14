@@ -1,0 +1,19 @@
+{
+  "uid": "sentinel-lite",
+  "title": "Sentinel-Lite Overview",
+  "tags": ["sentinel-lite"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {"from": "now-15m", "to": "now"},
+  "panels": [
+    {"id": 1, "type": "stat", "title": "Probe Up", "gridPos": {"x": 0, "y": 0, "w": 6, "h": 6}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "targets": [{"refId": "A", "expr": "sentinel_probe_up", "legendFormat": "{{node_id}}/{{service_id}}"}], "fieldConfig": {"defaults": {"unit": "none", "min": 0, "max": 1}, "overrides": []}},
+    {"id": 2, "type": "timeseries", "title": "Probe Latency (ms)", "gridPos": {"x": 6, "y": 0, "w": 9, "h": 6}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "targets": [{"refId": "A", "expr": "sentinel_probe_latency_ms", "legendFormat": "{{node_id}}/{{service_id}}"}], "fieldConfig": {"defaults": {"unit": "ms"}, "overrides": []}},
+    {"id": 3, "type": "stat", "title": "Alerts Firing", "gridPos": {"x": 15, "y": 0, "w": 4, "h": 6}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "targets": [{"refId": "A", "expr": "sentinel_alerts_firing", "legendFormat": "firing"}], "fieldConfig": {"defaults": {"unit": "none"}, "overrides": []}},
+    {"id": 4, "type": "stat", "title": "Alerts Suppressed", "gridPos": {"x": 19, "y": 0, "w": 5, "h": 6}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "targets": [{"refId": "A", "expr": "sentinel_alerts_suppressed", "legendFormat": "suppressed"}], "fieldConfig": {"defaults": {"unit": "none"}, "overrides": []}},
+    {"id": 5, "type": "timeseries", "title": "Circuit Breaker Open", "gridPos": {"x": 0, "y": 6, "w": 8, "h": 7}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "targets": [{"refId": "A", "expr": "sentinel_circuit_breaker_open", "legendFormat": "{{service_id}}"}], "fieldConfig": {"defaults": {"unit": "none", "min": 0, "max": 1}, "overrides": []}},
+    {"id": 6, "type": "timeseries", "title": "Host Memory Used (%)", "gridPos": {"x": 8, "y": 6, "w": 8, "h": 7}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "targets": [{"refId": "A", "expr": "sentinel_host_mem_used_pct", "legendFormat": "{{node_id}}"}], "fieldConfig": {"defaults": {"unit": "percent"}, "overrides": []}},
+    {"id": 7, "type": "timeseries", "title": "Log Size (MB)", "gridPos": {"x": 16, "y": 6, "w": 8, "h": 7}, "datasource": {"type": "prometheus", "uid": "prometheus"}, "targets": [{"refId": "A", "expr": "sentinel_log_size_mb", "legendFormat": "{{node_id}}/{{service_id}}"}], "fieldConfig": {"defaults": {"unit": "decmbytes"}, "overrides": []}}
+  ]
+}

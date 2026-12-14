@@ -1,0 +1,11 @@
+.git
+.gitignore
+.sentinel_state
+configs/local.json
+__pycache__
+*.pyc
+*.pyo
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

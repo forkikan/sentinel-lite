@@ -183,6 +183,17 @@ _PROM_META: Dict[str, Tuple[str, str]] = {
 }
 
 
+_STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
+
+
+def build_webhook_payload(webhook_url: str, text: str) -> Dict[str, Any]:
+    """Auto-format webhook JSON payload for Feishu/Lark vs generic Slack-style webhooks."""
+    host = (urlparse(webhook_url).hostname or "").lower()
+    if host.endswith("feishu.cn") or host.endswith("larksuite.com"):
+        return {"msg_type": "text", "content": {"text": text}}
+    return {"text": text}
+
+
 class ControlPlane:
     """Headless JSON API + Prometheus /metrics Control Plane."""
 
@@ -260,7 +271,8 @@ class ControlPlane:
         if not self.config.webhook_url:
             return
         try:
-            req = urllib.request.Request(self.config.webhook_url, data=json.dumps({"text": text}).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+            payload = build_webhook_payload(self.config.webhook_url, text)
+            req = urllib.request.Request(self.config.webhook_url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, timeout=2.0):
                 pass
         except Exception:
@@ -285,7 +297,12 @@ class ControlPlane:
 
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
-                if parsed.path in ("/", "/health"):
+                if parsed.path == "/":
+                    if _STATIC_INDEX.exists():
+                        self._send(200, _STATIC_INDEX.read_bytes(), "text/html; charset=utf-8")
+                    else:
+                        self._json(200, {"status": "ok", "service": "sentinel-lite"})
+                elif parsed.path == "/health":
                     self._json(200, {"status": "ok", "service": "sentinel-lite"})
                 elif parsed.path == "/api/status":
                     self._json(200, cp.status_snapshot())
@@ -307,6 +324,9 @@ class ControlPlane:
                     return
                 p = urlparse(self.path).path
                 if p == "/api/ingest":
+                    if not isinstance(data, dict) or not data.get("node_id"):
+                        self._json(400, {"error": "missing_node_id"})
+                        return
                     self._json(200, cp.ingest(data))
                 elif p == "/api/rca/generate":
                     svc = str(data.get("service_id", ""))
