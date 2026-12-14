@@ -8,3 +8,4 @@ __pycache__/
 configs/local.json
 *.log
 .DS_Store
+docs/private/

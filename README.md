@@ -108,6 +108,7 @@ docker compose up --build
 - **Linux (`systemd`)**: See [`deploy/systemd/sentinel-lite.service`](deploy/systemd/sentinel-lite.service) (`MemoryMax=80M`).
 - **Webhooks**: `webhook_url` automatically formats payloads for **Feishu / Lark** (`open.feishu.cn` / `open.larksuite.com`) and generic Slack-style `{"text": ...}` webhooks.
 - **On-Call Runbook**: See [`docs/RUNBOOK.md`](docs/RUNBOOK.md) for circuit-breaker reset, cascade triage, LogWatch, and SQLite backup SOPs.
+- **Architecture & Design FAQ**: See [`docs/ARCHITECTURE_FAQ.md`](docs/ARCHITECTURE_FAQ.md) (中文) for edge trade-offs, topology suppression, guardrailed remediation, and resilience validation deep-dives.
 
 ## Verified Chaos Benchmark Results
 

@@ -108,6 +108,7 @@ docker compose up --build
 - **Linux (`systemd`)**：参见 [`deploy/systemd/sentinel-lite.service`](deploy/systemd/sentinel-lite.service)（内置 `MemoryMax=80M` 内存硬限制）。
 - **Webhook 通知**：`webhook_url` 自动识别 **飞书 / Lark**（`open.feishu.cn` / `open.larksuite.com`）与通用 Slack 风格 `{"text": ...}` 载荷格式。
 - **值班手册（Runbook）**：参见 [`docs/RUNBOOK.md`](docs/RUNBOOK.md)，包含熔断器复位、级联故障排查、日志巡检与 SQLite 备份 SOP。
+- **架构设计复盘与 FAQ**：参见 [`docs/ARCHITECTURE_FAQ.md`](docs/ARCHITECTURE_FAQ.md)，详解边缘架构减法、DAG 拓扑降噪、护栏式自愈与并发韧性验证。
 
 ## 实测混沌基准结果
 
