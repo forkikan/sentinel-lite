@@ -130,7 +130,7 @@ async function refreshAll(){
 
     document.getElementById("nodes-cnt").textContent = nodes.length;
     document.getElementById("tb-nodes").innerHTML = nodes.length ? nodes.map(n =>
-      `<tr><td class="mono">${esc(n.node_id)}</td><td>${esc(n.role)}</td><td>${badge(n.status)}</td><td class="mono">${esc(fmtTs(n.last_seen_ts))}</td></tr>`
+      `<tr><td class="mono">${esc(n.node_id)}</td><td>${esc(n.role)}</td><td>${badge(n.status)}</td><td class="mono">${esc(fmtTs(n.last_seen ?? n.last_seen_ts))}</td></tr>`
     ).join("") : `<tr><td colspan="4" class="empty">No nodes reported yet</td></tr>`;
 
     document.getElementById("evals-cnt").textContent = evals.length;

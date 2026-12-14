@@ -22,7 +22,7 @@ start_service() {
 
     procd_open_instance server
     procd_set_param command "$PYTHON_BIN" "${SENTINEL_DIR}/sentinel.py" server \
-        --config "$SENTINEL_CFG" --host "$SENTINEL_HOST" --port "$SENTINEL_PORT"
+        --config "$SENTINEL_CFG" --port "$SENTINEL_PORT"
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
     procd_set_param stderr 1
