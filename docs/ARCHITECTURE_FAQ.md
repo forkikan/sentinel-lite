@@ -26,8 +26,8 @@
 **两层机制协同：角色感知活性（Role-Aware Liveness）+ 拓扑 DAG 根因抑制（Topology Suppression）。**
 
 - **节点双角色模型**：
-  - `always_on`（如 7×24 运行的边缘 NAS / 服务器）：心跳超时即判定节点 `offline`，触发根因告警，并抑制其下挂服务与子节点的派生告警。
-  - `ephemeral_workstation`（如会合盖休眠的开发机）：心跳超时后静默标记为 `ephemeral_offline`，**不触发告警也不触发自愈**，从源头消除夜间/休眠期的告警疲劳。
+  - `always_on`（如 7×24 运行的边缘 NAS / 服务器）：心跳超时即判定节点 `down`，触发根因告警，并通过 `parent_node` 抑制其下挂服务与子节点的派生告警。
+  - `ephemeral_workstation`（如会合盖休眠的开发机）：心跳超时后静默标记为 `sleeping`（服务状态 `ephemeral_offline`），**不触发告警也不触发自愈**，从源头消除夜间/休眠期的告警疲劳。
 - **DAG 依赖传播与根因收敛**：
   - 服务与节点通过 `depends_on` 和 `parent_node` 构成有向无环图。
   - 每个评估周期先计算单服务的 5m/60m 双窗口 Error Budget Burn-Rate 与滞回（Hysteresis）状态，再做拓扑归因：一旦上游节点离线或任意上游依赖处于 `firing`/`suppressed` 状态，下游服务即降级为 `suppressed` 并记录 `suppressed_by`，仅保留最顶层根因处于 `firing`。
@@ -74,9 +74,9 @@
 
 ---
 
-## 7. 三层可观测性阶梯（Three-Tier Observability Ladder）
+## 7. 三层可观测性方案（Observability Profiles）
 
-按资源预算与查询需求逐级选择，三层共用同一 `/metrics` 端点，并对称提供日志能力（第一层只读日志尾部，第二层 VictoriaLogs + Fluent Bit，第三层 ELK/Loki）：
+按资源预算与查询需求逐级选择（完整领域术语见 [`GLOSSARY.md`](../GLOSSARY.md)，架构决策见 [`docs/adr/`](adr/)），三档共用同一 `/metrics` 端点，并对称提供日志能力（Built-in 只读日志尾部、Lightweight VictoriaLogs + Fluent Bit、Enterprise ELK/Loki）：
 
 | 层级 | 指标 + 日志技术栈 | 运行期内存（RSS） | 适用场景 |
 |---|---|---|---|

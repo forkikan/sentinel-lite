@@ -36,6 +36,7 @@ class SLOEngine:
         self._fail_streaks: Dict[str, int] = {}
         self._ok_streaks: Dict[str, int] = {}
         self._active_firing: Dict[str, bool] = {}
+        self._last_probe_ts: Dict[str, float] = {}
 
     def evaluate_all(self, now_ts: Optional[float] = None) -> List[EvaluationResult]:
         now = now_ts if now_ts is not None else time.time()
@@ -53,11 +54,34 @@ class SLOEngine:
                 else:
                     down_always_on[nid] = True
                     self.storage.upsert_node(nid, ncfg.role, last_seen, status="down")
-                    self.storage.upsert_alert({"alert_id": f"node:{nid}:down", "ts": now, "node_id": nid, "service_id": "host", "severity": "critical", "rule": "node_heartbeat_timeout", "message": f"Always-on node {nid} missed heartbeat >{ncfg.heartbeat_timeout_sec}s", "status": "firing"})
-            elif nd:
-                self.storage.upsert_alert({"alert_id": f"node:{nid}:down", "ts": now, "node_id": nid, "service_id": "host", "severity": "ok", "rule": "node_heartbeat_timeout", "message": f"Node {nid} online", "status": "resolved", "resolved_ts": now})
 
-        raw = {p.service_id: self._evaluate_probe(p, now, down_always_on, ephemeral_offline) for p in self.config.probes}
+        suppressed_nodes: Dict[str, str] = {}
+        for nid in self.config.nodes:
+            anc = self._find_down_ancestor_node(nid, down_always_on)
+            if anc:
+                suppressed_nodes[nid] = anc
+
+        for nid, ncfg in self.config.nodes.items():
+            nd = nodes_db.get(nid)
+            if not nd:
+                continue
+            if nid in down_always_on:
+                anc = suppressed_nodes.get(nid)
+                self.storage.upsert_alert({
+                    "alert_id": f"node:{nid}:down", "ts": now, "node_id": nid, "service_id": "host",
+                    "severity": "critical", "rule": "node_heartbeat_timeout",
+                    "message": (f"Suppressed by parent node {anc}" if anc else f"Always-on node {nid} missed heartbeat >{ncfg.heartbeat_timeout_sec}s"),
+                    "suppressed_by": f"node:{anc}:down" if anc else None,
+                    "status": "suppressed" if anc else "firing",
+                })
+            elif nid not in ephemeral_offline:
+                self.storage.upsert_alert({
+                    "alert_id": f"node:{nid}:down", "ts": now, "node_id": nid, "service_id": "host",
+                    "severity": "ok", "rule": "node_heartbeat_timeout", "message": f"Node {nid} online",
+                    "suppressed_by": None, "status": "resolved", "resolved_ts": now,
+                })
+
+        raw = {p.service_id: self._evaluate_probe(p, now, down_always_on, ephemeral_offline, suppressed_nodes) for p in self.config.probes}
         out: List[EvaluationResult] = []
         for p in self.config.probes:
             res = raw[p.service_id]
@@ -76,6 +100,20 @@ class SLOEngine:
             out.append(res)
         return out
 
+    def _find_down_ancestor_node(self, node_id: str, down_always_on: Dict[str, bool]) -> Optional[str]:
+        visited = {node_id}
+        cur = self.config.nodes.get(node_id)
+        root_down: Optional[str] = None
+        while cur and cur.parent_node:
+            parent = cur.parent_node
+            if parent in visited:
+                break
+            visited.add(parent)
+            if parent in down_always_on:
+                root_down = parent
+            cur = self.config.nodes.get(parent)
+        return root_down
+
     def _find_unhealthy_upstream(self, probe: ProbeConfig, raw: Dict[str, EvaluationResult]) -> Optional[str]:
         pmap = {p.service_id: p for p in self.config.probes}
         visited, queue, candidate = set(), list(probe.depends_on), None
@@ -90,9 +128,15 @@ class SLOEngine:
                 queue.extend(pmap[dep].depends_on)
         return candidate
 
-    def _evaluate_probe(self, p: ProbeConfig, now: float, down_on: Dict[str, bool], eph_off: Dict[str, bool]) -> EvaluationResult:
+    def _evaluate_probe(
+        self, p: ProbeConfig, now: float, down_on: Dict[str, bool],
+        eph_off: Dict[str, bool], suppressed_nodes: Optional[Dict[str, str]] = None,
+    ) -> EvaluationResult:
         if p.node_id in eph_off:
             return EvaluationResult(p.service_id, p.node_id, "ephemeral_offline", "ok", 0.0, 0.0, f"node:{p.node_id}:ephemeral_offline", "Workstation sleeping/offline (expected)")
+        if suppressed_nodes and p.node_id in suppressed_nodes:
+            anc = suppressed_nodes[p.node_id]
+            return EvaluationResult(p.service_id, p.node_id, "suppressed", "critical", 0.0, 0.0, f"node:{anc}:down", f"Suppressed: ancestor node {anc} is down")
         if p.node_id in down_on:
             return EvaluationResult(p.service_id, p.node_id, "suppressed", "critical", 0.0, 0.0, f"node:{p.node_id}:down", f"Suppressed: parent node {p.node_id} is down")
 
@@ -101,13 +145,18 @@ class SLOEngine:
         budget = max(1e-6, 1.0 - p.slo_target)
         burn_5m, burn_60m = self._burn_rate(pts_5m, budget), self._burn_rate(pts_60m, budget)
 
-        latest_up = pts_5m[-1][1] if pts_5m else (pts_60m[-1][1] if pts_60m else 1.0)
-        if latest_up < 0.5:
-            self._fail_streaks[p.service_id] = self._fail_streaks.get(p.service_id, 0) + 1
-            self._ok_streaks[p.service_id] = 0
-        else:
-            self._ok_streaks[p.service_id] = self._ok_streaks.get(p.service_id, 0) + 1
-            self._fail_streaks[p.service_id] = 0
+        latest_pt = pts_5m[-1] if pts_5m else (pts_60m[-1] if pts_60m else None)
+        latest_up = latest_pt[1] if latest_pt is not None else 1.0
+        if latest_pt is not None:
+            latest_ts = latest_pt[0]
+            if latest_ts > self._last_probe_ts.get(p.service_id, -1.0):
+                self._last_probe_ts[p.service_id] = latest_ts
+                if latest_up < 0.5:
+                    self._fail_streaks[p.service_id] = self._fail_streaks.get(p.service_id, 0) + 1
+                    self._ok_streaks[p.service_id] = 0
+                else:
+                    self._ok_streaks[p.service_id] = self._ok_streaks.get(p.service_id, 0) + 1
+                    self._fail_streaks[p.service_id] = 0
 
         fs, oks = self._fail_streaks.get(p.service_id, 0), self._ok_streaks.get(p.service_id, 0)
         fast = burn_5m >= 14.4 and (burn_60m >= 1.0 or fs >= self.min_fail_streak)
@@ -135,26 +184,46 @@ class CircuitBreakerState:
 
 
 class Remediator:
-    """Guardrailed Tier 0/1/2 remediation controller with cooldown, circuit breaker, and probe verify."""
+    """Guardrailed Tier 0/1/2 remediation controller with cooldown, persisted circuit breaker, and probe verify."""
 
     def __init__(
         self, config: SentinelConfig, storage: Storage, max_failures: int = 3,
         cooldown_sec: float = 15.0, verify_probes: int = 2, verify_interval_sec: float = 0.5,
         probe_runner: Optional[Callable[[ProbeConfig], bool]] = None,
         cmd_runner: Optional[Callable[[str, Optional[str]], int]] = None,
+        notifier: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.config, self.storage = config, storage
         self.max_failures, self.cooldown_sec = max_failures, cooldown_sec
         self.verify_probes, self.verify_interval_sec = verify_probes, verify_interval_sec
         self._probe_runner = probe_runner
         self._cmd_runner = cmd_runner or self._default_cmd_runner
+        self._notifier = notifier
         self._breakers: Dict[str, CircuitBreakerState] = {}
+        self._log_alert_active: Dict[str, bool] = {}
+        self._load_persisted_breakers()
+
+    def _load_persisted_breakers(self) -> None:
+        for row in self.storage.list_circuit_breakers():
+            self._breakers[str(row["service_id"])] = CircuitBreakerState(
+                consecutive_failures=int(row["consecutive_failures"]),
+                state=str(row["state"]),
+                last_attempt_ts=float(row["last_attempt_ts"]),
+                opened_ts=float(row["opened_ts"]),
+                total_attempts=int(row["total_attempts"]),
+            )
+
+    def _persist_breaker(self, service_id: str, b: CircuitBreakerState) -> None:
+        self.storage.upsert_circuit_breaker(
+            service_id, b.state, b.consecutive_failures, b.last_attempt_ts, b.opened_ts, b.total_attempts,
+        )
 
     def get_breaker(self, service_id: str) -> CircuitBreakerState:
         return self._breakers.setdefault(service_id, CircuitBreakerState())
 
     def reset_breaker(self, service_id: str) -> None:
         self._breakers[service_id] = CircuitBreakerState()
+        self.storage.delete_circuit_breaker(service_id)
 
     def process_evaluations(self, results: List[EvaluationResult], now_ts: Optional[float] = None) -> List[Dict[str, str]]:
         now = now_ts if now_ts is not None else time.time()
@@ -168,7 +237,7 @@ class Remediator:
         return actions
 
     def process_log_watches(self, now_ts: Optional[float] = None) -> List[Dict[str, str]]:
-        """Tier 0 read-only log size & tail-error alerting (delegates rotation to host logrotate)."""
+        """Tier 0 edge-triggered read-only log size & tail-error alerting (delegates rotation to host logrotate)."""
         now = now_ts if now_ts is not None else time.time()
         actions: List[Dict[str, str]] = []
         for lw in self.config.log_watches:
@@ -177,6 +246,7 @@ class Remediator:
             latest_mb = sz_pts[-1][1] if sz_pts else 0.0
             latest_err = int(err_pts[-1][1]) if err_pts else 0
             aid = f"log:{lw.watch_id}:health"
+            was_active = self._log_alert_active.get(lw.watch_id, False)
             if latest_mb > lw.max_size_mb or latest_err > 0:
                 parts = []
                 if latest_mb > lw.max_size_mb:
@@ -185,14 +255,22 @@ class Remediator:
                     parts.append(f"{latest_err} error hits in last {lw.tail_lines} lines")
                 msg = "; ".join(parts)
                 self.storage.upsert_alert({"alert_id": aid, "ts": now, "node_id": lw.node_id, "service_id": lw.service_id, "severity": "warning", "rule": "log_watch_threshold", "message": msg, "status": "firing"})
-                self.storage.record_remediation(now, lw.node_id, lw.service_id, 0, "log_threshold_alert", "notified", detail=msg)
-                actions.append({"service_id": lw.service_id, "action": "log_threshold_alert", "outcome": "notified"})
+                if not was_active:
+                    self._log_alert_active[lw.watch_id] = True
+                    self.storage.record_remediation(now, lw.node_id, lw.service_id, 0, "log_threshold_alert", "notified", detail=msg)
+                    if self._notifier:
+                        self._notifier(f"[LOG ALERT] {lw.service_id}@{lw.node_id} ({lw.watch_id}): {msg}")
+                    actions.append({"service_id": lw.service_id, "action": "log_threshold_alert", "outcome": "notified"})
             elif sz_pts or err_pts:
                 self.storage.upsert_alert({"alert_id": aid, "ts": now, "node_id": lw.node_id, "service_id": lw.service_id, "severity": "ok", "rule": "log_watch_threshold", "message": "Log within thresholds", "status": "resolved", "resolved_ts": now})
+                if was_active:
+                    self._log_alert_active[lw.watch_id] = False
+                    if self._notifier:
+                        self._notifier(f"[LOG RESOLVED] {lw.service_id}@{lw.node_id} ({lw.watch_id}): within thresholds")
         return actions
 
     def remediate_service(self, probe: ProbeConfig, now: float) -> Optional[Dict[str, str]]:
-        if probe.tier >= 2:
+        if probe.tier >= 2 or (self.config.local_node_id and probe.node_id != self.config.local_node_id and probe.tier == 1):
             self.storage.record_remediation(now, probe.node_id, probe.service_id, 2, "advisory_alert", "awaiting_human", detail=f"Tier 2 advisory only. Suggested: {probe.restart_cmd or probe.service_id}")
             return {"service_id": probe.service_id, "action": "advisory_alert", "outcome": "awaiting_human"}
         if probe.tier == 0:
@@ -218,14 +296,20 @@ class Remediator:
         if rc == 0 and verified:
             b.consecutive_failures = 0
             b.history.append("succeeded")
+            self._persist_breaker(probe.service_id, b)
             self.storage.record_remediation(now, probe.node_id, probe.service_id, 1, "restart_and_verify", "succeeded", dur_ms, f"Passed {self.verify_probes}/{self.verify_probes} semantic probes.")
             return {"service_id": probe.service_id, "action": "restart_and_verify", "outcome": "succeeded"}
 
         b.consecutive_failures += 1
         b.history.append("failed")
-        if b.consecutive_failures >= self.max_failures:
+        tripped_now = False
+        if b.consecutive_failures >= self.max_failures and b.state != "OPEN":
             b.state, b.opened_ts = "OPEN", now
+            tripped_now = True
+        self._persist_breaker(probe.service_id, b)
         self.storage.record_remediation(now, probe.node_id, probe.service_id, 1, "restart_and_verify", "failed", dur_ms, f"rc={rc}, verified={verified}, failures={b.consecutive_failures}/{self.max_failures}, breaker={b.state}")
+        if tripped_now and self._notifier:
+            self._notifier(f"[BREAKER OPEN] {probe.service_id}@{probe.node_id}: halted auto-remediation after {b.consecutive_failures} consecutive failures")
         return {"service_id": probe.service_id, "action": "restart_and_verify", "outcome": "failed"}
 
     def _verify_recovery(self, probe: ProbeConfig) -> bool:

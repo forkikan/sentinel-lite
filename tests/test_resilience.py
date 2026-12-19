@@ -494,6 +494,222 @@ class TestResilienceAndConcurrency(unittest.TestCase):
             cp.stop_http()
             cp.storage.close()
 
+    def test_circuit_breaker_and_open_incident_survive_restart(self) -> None:
+        """OPEN circuit breaker and open incident rehydrate from SQLite across ControlPlane restarts."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "persist.db"
+            cfg = SentinelConfig(
+                db_path=str(db_path),
+                local_node_id="edge-1",
+                nodes={"edge-1": NodeConfig("edge-1", "always_on", 60)},
+                probes=[ProbeConfig("svc-p", "edge-1", "http", "http://127.0.0.1:9/h", tier=1, restart_cmd="exit 1")],
+            )
+            st1 = Storage(db_path)
+            rem1 = Remediator(cfg, st1, max_failures=2, cooldown_sec=0.0, verify_probes=1, verify_interval_sec=0.0, probe_runner=lambda _p: False, cmd_runner=lambda _c, _w: 1)
+            cp1 = ControlPlane(cfg, st1, rem1)
+            base = 1700010000.0
+            try:
+                st1.upsert_node("edge-1", "always_on", base + 60, "online")
+                for i in range(3):
+                    ts = base + i * 10.0
+                    st1.insert_metrics([{"ts": ts, "node_id": "edge-1", "service_id": "svc-p", "metric": "probe_up", "value": 0.0}])
+                    cp1.run_evaluation_cycle(now_ts=ts)
+                self.assertEqual(rem1.get_breaker("svc-p").state, "OPEN")
+                self.assertEqual(len(st1.list_open_incidents()), 1)
+            finally:
+                st1.close()
+
+            st2 = Storage(db_path)
+            rem2 = Remediator(cfg, st2, max_failures=2, cooldown_sec=0.0, verify_probes=1, verify_interval_sec=0.0, probe_runner=lambda _p: True, cmd_runner=lambda _c, _w: 0)
+            cp2 = ControlPlane(cfg, st2, rem2)
+            try:
+                self.assertEqual(rem2.get_breaker("svc-p").state, "OPEN")
+                self.assertIn("svc-p", cp2._open_incidents)
+                for i in range(2):
+                    ts = base + 40.0 + i * 10.0
+                    st2.insert_metrics([{"ts": ts, "node_id": "edge-1", "service_id": "svc-p", "metric": "probe_up", "value": 1.0}])
+                    cp2.run_evaluation_cycle(now_ts=ts)
+                incs = st2.list_incidents(5)
+                self.assertEqual(len(incs), 1)
+                self.assertEqual(incs[0]["status"], "resolved")
+                self.assertIsNotNone(incs[0]["mttr_sec"])
+                rem2.reset_breaker("svc-p")
+                self.assertEqual(st2.list_circuit_breakers(), [])
+            finally:
+                st2.close()
+
+    def test_no_false_hysteresis_and_agent_probe_interval(self) -> None:
+        """Repeated evals without a new sample do not advance streak; Agent honors probe.interval_sec."""
+        cfg = SentinelConfig(
+            db_path=":memory:",
+            nodes={"n1": NodeConfig("n1", "always_on", 60)},
+            probes=[
+                ProbeConfig("fast-svc", "n1", "tcp", "127.0.0.1:1", interval_sec=1.0, timeout_sec=0.05),
+                ProbeConfig("slow-svc", "n1", "tcp", "127.0.0.1:1", interval_sec=60.0, timeout_sec=0.05),
+            ],
+        )
+        st = Storage(":memory:")
+        slo = SLOEngine(cfg, st, min_fail_streak=2, min_ok_streak=2)
+        try:
+            t0 = 1700020000.0
+            st.upsert_node("n1", "always_on", t0 + 50, "online")
+            st.insert_metrics([{"ts": t0, "node_id": "n1", "service_id": "fast-svc", "metric": "probe_up", "value": 0.0}])
+            for dt in (0.0, 2.0, 4.0):
+                res = {e.service_id: e for e in slo.evaluate_all(t0 + dt)}
+                self.assertEqual(res["fast-svc"].status, "healthy")
+            st.insert_metrics([{"ts": t0 + 5.0, "node_id": "n1", "service_id": "fast-svc", "metric": "probe_up", "value": 0.0}])
+            res2 = {e.service_id: e for e in slo.evaluate_all(t0 + 5.0)}
+            self.assertEqual(res2["fast-svc"].status, "firing")
+        finally:
+            st.close()
+
+        ag = SentinelAgent(cfg, "n1")
+        ag.collect_once(now_ts=1000.0)
+        b1 = ag.metric_buffer.drain(100)
+        self.assertTrue(any(m["service_id"] == "slow-svc" for m in b1))
+        ag.collect_once(now_ts=1005.0)
+        b2 = ag.metric_buffer.drain(100)
+        self.assertTrue(any(m["service_id"] == "fast-svc" for m in b2))
+        self.assertFalse(any(m["service_id"] == "slow-svc" for m in b2))
+
+    def test_parent_node_suppression_dag_cycle_and_local_node_boundary(self) -> None:
+        """parent_node down suppresses child node/probes; load_config rejects DAG cycles and remote tier=1."""
+        from sentinel_core.model import load_config
+
+        cfg = SentinelConfig(
+            db_path=":memory:",
+            local_node_id="nas-root",
+            nodes={
+                "nas-root": NodeConfig("nas-root", "always_on", 30),
+                "child-edge": NodeConfig("child-edge", "always_on", 30, parent_node="nas-root"),
+            },
+            probes=[
+                ProbeConfig("child-api", "child-edge", "http", "http://127.0.0.1:9/h", tier=2),
+            ],
+            log_watches=[
+                LogWatchConfig("remote-log", "child-edge", "child-api", "/etc/hosts"),
+            ],
+        )
+        st = Storage(":memory:")
+        cp = ControlPlane(cfg, st)
+        try:
+            t0 = 1700030000.0
+            st.upsert_node("nas-root", "always_on", t0, "online")
+            st.upsert_node("child-edge", "always_on", t0 + 50, "online")
+            evals = {e.service_id: e for e in cp.slo.evaluate_all(t0 + 60)}
+            self.assertEqual(evals["child-api"].status, "suppressed")
+            self.assertEqual(evals["child-api"].suppressed_by, "node:nas-root:down")
+
+            tail = cp.get_logs_tail(watch_id="remote-log")
+            self.assertFalse(tail["exists"])
+            self.assertEqual(tail["lines"], [])
+        finally:
+            st.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cyc = Path(tmp) / "cycle.json"
+            cyc.write_text(json.dumps({
+                "nodes": [{"node_id": "n1"}],
+                "probes": [
+                    {"service_id": "a", "node_id": "n1", "kind": "http", "target": "http://127.0.0.1:1", "depends_on": ["b"]},
+                    {"service_id": "b", "node_id": "n1", "kind": "http", "target": "http://127.0.0.1:2", "depends_on": ["a"]},
+                ],
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(cyc)
+
+            rem_cfg = Path(tmp) / "remote_tier1.json"
+            rem_cfg.write_text(json.dumps({
+                "local_node_id": "nas-root",
+                "nodes": [{"node_id": "nas-root"}, {"node_id": "peer-node"}],
+                "probes": [
+                    {"service_id": "peer-api", "node_id": "peer-node", "kind": "http", "target": "http://127.0.0.1:1", "tier": 1, "restart_cmd": "true"},
+                ],
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(rem_cfg)
+
+    def test_edge_triggered_log_alerts_and_webhook_coverage(self) -> None:
+        """LogWatch writes remediation_events only on state transition; webhooks cover node/breaker/log."""
+        notes = []
+        cfg = SentinelConfig(
+            db_path=":memory:",
+            nodes={"n1": NodeConfig("n1", "always_on", 30)},
+            probes=[ProbeConfig("svc-w", "n1", "http", "http://127.0.0.1:9/h", tier=1, restart_cmd="exit 1")],
+            log_watches=[LogWatchConfig("w-log", "n1", "svc-w", "/tmp/unused.log", max_size_mb=1.0)],
+        )
+        st = Storage(":memory:")
+        rem = Remediator(cfg, st, max_failures=1, cooldown_sec=0.0, verify_probes=1, verify_interval_sec=0.0, probe_runner=lambda _p: False, cmd_runner=lambda _c, _w: 1, notifier=notes.append)
+        cp = ControlPlane(cfg, st, rem)
+        cp._notify_webhook = notes.append  # type: ignore[method-assign]
+        rem._notifier = notes.append
+        try:
+            t0 = 1700040000.0
+            st.upsert_node("n1", "always_on", t0 + 20, "online")
+            st.insert_metrics([{"ts": t0, "node_id": "n1", "service_id": "svc-w", "metric": "log_size_mb", "value": 5.0}])
+            for dt in (0.0, 5.0, 10.0):
+                cp.run_evaluation_cycle(now_ts=t0 + dt)
+            log_rems = [r for r in st.list_remediations(50) if r["action"] == "log_threshold_alert"]
+            self.assertEqual(len(log_rems), 1)
+            self.assertTrue(any("[LOG ALERT]" in m for m in notes))
+
+            for i in range(2):
+                ts = t0 + 11.0 + i
+                st.insert_metrics([{"ts": ts, "node_id": "n1", "service_id": "svc-w", "metric": "probe_up", "value": 0.0}])
+                cp.run_evaluation_cycle(now_ts=ts)
+            self.assertTrue(any("[BREAKER OPEN]" in m for m in notes))
+
+            cp.run_evaluation_cycle(now_ts=t0 + 100.0)
+            self.assertTrue(any("[NODE DOWN]" in m for m in notes))
+        finally:
+            st.close()
+
+    def test_api_token_auth_and_post_body_limit(self) -> None:
+        """Bearer api_token protects /api/* and /metrics while leaving /health open; >1MiB POST returns 413."""
+        port = _free_port()
+        cfg = SentinelConfig(
+            server_host="127.0.0.1",
+            server_port=port,
+            db_path=":memory:",
+            api_token="secret-edge-token",
+            nodes={"n1": NodeConfig("n1")},
+        )
+        cp = ControlPlane(cfg, Storage(":memory:"))
+        httpd = cp.start_http(eval_interval_sec=60.0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                self.assertEqual(r.getcode(), 200)
+
+            for path in ("/api/status", "/metrics"):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2)
+                self.assertEqual(ctx.exception.code, 401)
+
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/status", headers={"Authorization": "Bearer secret-edge-token"})
+            with urllib.request.urlopen(req, timeout=2) as r:
+                self.assertEqual(r.getcode(), 200)
+
+            ag = SentinelAgent(cfg, "n1", f"http://127.0.0.1:{port}")
+            ag.metric_buffer.push_many([{"ts": time.time(), "node_id": "n1", "service_id": "host", "metric": "host_load1", "value": 0.5}])
+            self.assertTrue(ag.flush_once())
+
+            import http.client
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                conn.putrequest("POST", "/api/ingest")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Authorization", "Bearer secret-edge-token")
+                conn.putheader("Content-Length", str(1_048_577))
+                conn.endheaders()
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 413)
+            finally:
+                conn.close()
+        finally:
+            cp.stop_http()
+            cp.storage.close()
+
 
 if __name__ == "__main__":
     unittest.main()

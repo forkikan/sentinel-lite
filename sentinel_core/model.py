@@ -31,7 +31,7 @@ class ProbeConfig:
     node_id: str
     kind: str  # "http" | "tcp"
     target: str
-    interval_sec: int = 10
+    interval_sec: float = 10.0
     timeout_sec: float = 3.0
     depends_on: List[str] = field(default_factory=list)
     slo_target: float = 0.99
@@ -68,10 +68,32 @@ class SentinelConfig:
     nodes: Dict[str, NodeConfig] = field(default_factory=dict)
     probes: List[ProbeConfig] = field(default_factory=list)
     log_watches: List[LogWatchConfig] = field(default_factory=list)
+    local_node_id: Optional[str] = None
+    api_token: Optional[str] = None
+
+
+def _check_dag_acyclic(edges: Dict[str, List[str]], label: str) -> None:
+    state: Dict[str, int] = {}
+
+    def _dfs(node: str) -> None:
+        state[node] = 1
+        for nxt in edges.get(node, []):
+            st = state.get(nxt, 0)
+            if st == 1:
+                raise ValueError(f"Cycle detected in {label} involving {node!r} -> {nxt!r}")
+            if st == 0 and nxt in edges:
+                _dfs(nxt)
+        state[node] = 2
+
+    for k in edges:
+        if state.get(k, 0) == 0:
+            _dfs(k)
 
 
 def load_config(path: Union[str, Path]) -> SentinelConfig:
     raw: Dict[str, Any] = json.loads(Path(path).read_text(encoding="utf-8"))
+    local_node_id = raw.get("local_node_id")
+    api_token = raw.get("api_token")
     nodes: Dict[str, NodeConfig] = {}
     for n in raw.get("nodes", []):
         role = n.get("role", "always_on")
@@ -87,14 +109,21 @@ def load_config(path: Union[str, Path]) -> SentinelConfig:
             raise ValueError(f"Invalid probe kind {kind!r} (only http/tcp)")
         if tier not in VALID_TIERS:
             raise ValueError(f"Invalid tier {tier}")
+        if local_node_id and pr["node_id"] != local_node_id and tier == 1 and pr.get("restart_cmd"):
+            raise ValueError(
+                f"Remote probe {pr['service_id']!r} on node {pr['node_id']!r} cannot use tier=1 restart_cmd "
+                f"(local_node_id={local_node_id!r}); use tier=2 advisory-only"
+            )
         probes.append(
             ProbeConfig(
                 pr["service_id"], pr["node_id"], kind, pr["target"],
-                int(pr.get("interval_sec", 10)), float(pr.get("timeout_sec", 3.0)),
+                float(pr.get("interval_sec", 10.0)), float(pr.get("timeout_sec", 3.0)),
                 list(pr.get("depends_on", [])), float(pr.get("slo_target", 0.99)),
                 tier, pr.get("restart_cmd"), pr.get("workdir"), pr.get("git_repo"),
             )
         )
+    _check_dag_acyclic({nid: ([n.parent_node] if n.parent_node else []) for nid, n in nodes.items()}, "node parent_node")
+    _check_dag_acyclic({p.service_id: list(p.depends_on) for p in probes}, "probe depends_on")
     log_watches: List[LogWatchConfig] = []
     for lw in raw.get("log_watches", []):
         tier = int(lw.get("tier", 0))
@@ -113,7 +142,7 @@ def load_config(path: Union[str, Path]) -> SentinelConfig:
         int(raw.get("agent_buffer_capacity", 1000)), int(raw.get("agent_flush_interval_sec", 5)),
         raw.get("webhook_url"), raw.get("llm_api_base"),
         str(raw.get("llm_api_key_env", "SENTINEL_LLM_API_KEY")), str(raw.get("llm_model", "gpt-4o-mini")),
-        nodes, probes, log_watches,
+        nodes, probes, log_watches, local_node_id=local_node_id, api_token=api_token,
     )
 
 
@@ -193,6 +222,11 @@ CREATE TABLE IF NOT EXISTS incidents (
     incident_id TEXT PRIMARY KEY, opened_ts REAL NOT NULL, resolved_ts REAL, node_id TEXT NOT NULL,
     service_id TEXT NOT NULL, trigger_rule TEXT NOT NULL, mttr_sec REAL,
     rca_markdown TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open'
+);
+CREATE TABLE IF NOT EXISTS circuit_breakers (
+    service_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'CLOSED',
+    consecutive_failures INTEGER NOT NULL DEFAULT 0, last_attempt_ts REAL NOT NULL DEFAULT 0.0,
+    opened_ts REAL NOT NULL DEFAULT 0.0, total_attempts INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -339,6 +373,32 @@ class Storage:
     def list_incidents(self, limit: int = 50) -> List[Dict[str, Any]]:
         with self._lock:
             return [dict(r) for r in self._conn.execute("SELECT * FROM incidents ORDER BY opened_ts DESC LIMIT ?", (limit,)).fetchall()]
+
+    def list_open_incidents(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM incidents WHERE status='open' ORDER BY opened_ts ASC").fetchall()]
+
+    def upsert_circuit_breaker(
+        self, service_id: str, state: str, consecutive_failures: int,
+        last_attempt_ts: float, opened_ts: float, total_attempts: int,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO circuit_breakers(service_id,state,consecutive_failures,last_attempt_ts,opened_ts,total_attempts) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(service_id) DO UPDATE SET state=excluded.state,consecutive_failures=excluded.consecutive_failures,"
+                "last_attempt_ts=excluded.last_attempt_ts,opened_ts=excluded.opened_ts,total_attempts=excluded.total_attempts",
+                (service_id, state, int(consecutive_failures), float(last_attempt_ts), float(opened_ts), int(total_attempts)),
+            )
+            self._conn.commit()
+
+    def list_circuit_breakers(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM circuit_breakers ORDER BY service_id").fetchall()]
+
+    def delete_circuit_breaker(self, service_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM circuit_breakers WHERE service_id=?", (service_id,))
+            self._conn.commit()
 
     def prune_expired(self, now_ts: Optional[float] = None, retention_days: int = 7) -> Dict[str, int]:
         cutoff = (now_ts if now_ts is not None else time.time()) - retention_days * 86400

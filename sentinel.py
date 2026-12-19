@@ -76,7 +76,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
             cfg = SentinelConfig(
                 server_host="127.0.0.1", server_port=cp_port, db_path=str(db_file),
                 nodes={"demo-node": NodeConfig("demo-node", "always_on", 30)},
-                probes=[ProbeConfig("demo-api", "demo-node", "http", f"http://127.0.0.1:{t_port}/health", tier=1, restart_cmd=recover_cmd)],
+                probes=[ProbeConfig("demo-api", "demo-node", "http", f"http://127.0.0.1:{t_port}/health", interval_sec=0.25, tier=1, restart_cmd=recover_cmd)],
                 log_watches=[LogWatchConfig("w-demo", "demo-node", "demo-api", str(log_file), max_size_mb=5.0, tail_lines=20)],
             )
             st = Storage(cfg.db_path)

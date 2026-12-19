@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -13,10 +14,18 @@ import socket
 import subprocess
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 import urllib.error
 import urllib.request
+
+_MAX_POST_BODY_BYTES = 1_048_576  # 1 MiB hard cap on POST payloads
+
+
+def _resolve_api_token(config: SentinelConfig) -> Optional[str]:
+    tok = config.api_token or os.environ.get("SENTINEL_API_TOKEN", "")
+    tok = tok.strip() if isinstance(tok, str) else ""
+    return tok or None
 
 from sentinel_core.engine import EvaluationResult, Remediator, SLOEngine, generate_rca_report
 from sentinel_core.model import LogWatchConfig, ProbeConfig, RingBuffer, SentinelConfig, Storage
@@ -114,15 +123,19 @@ class SentinelAgent:
         self.config, self.node_id = config, node_id
         self.server_url = (server_url or f"http://{config.server_host}:{config.server_port}").rstrip("/")
         self.metric_buffer: RingBuffer[Dict[str, Any]] = RingBuffer(capacity=config.agent_buffer_capacity)
+        self._last_probe_run: Dict[str, float] = {}
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-    def collect_once(self, now_ts: Optional[float] = None) -> int:
+    def collect_once(self, now_ts: Optional[float] = None, force: bool = False) -> int:
         ts = now_ts if now_ts is not None else time.time()
         metrics = collect_host_metrics(self.node_id, now_ts=ts)
         for p in self.config.probes:
             if p.node_id == self.node_id:
-                metrics.extend(run_probe(p, now_ts=ts))
+                last = self._last_probe_run.get(p.service_id)
+                if force or last is None or (ts - last) >= max(0.0, float(p.interval_sec)):
+                    metrics.extend(run_probe(p, now_ts=ts))
+                    self._last_probe_run[p.service_id] = ts
         for lw in self.config.log_watches:
             if lw.node_id == self.node_id:
                 metrics.extend(check_log_watch(lw, now_ts=ts))
@@ -134,7 +147,11 @@ class SentinelAgent:
         batch = self.metric_buffer.drain(max_batch)
         ncfg = self.config.nodes.get(self.node_id)
         payload = {"node_id": self.node_id, "role": ncfg.role if ncfg else "always_on", "ts": time.time(), "metrics": batch}
-        req = urllib.request.Request(f"{self.server_url}/api/ingest", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+        headers = {"Content-Type": "application/json"}
+        tok = _resolve_api_token(self.config)
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(f"{self.server_url}/api/ingest", data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 if 200 <= resp.getcode() < 300:
@@ -201,9 +218,18 @@ class ControlPlane:
         self.config = config
         self.storage = storage or Storage(config.db_path)
         self.slo = SLOEngine(config, self.storage)
-        self.remediator = remediator or Remediator(config, self.storage)
+        self.remediator = remediator or Remediator(config, self.storage, notifier=self._notify_webhook)
+        if self.remediator._notifier is None:
+            self.remediator._notifier = self._notify_webhook
         self.last_evaluations: List[EvaluationResult] = []
-        self._open_incidents: Dict[str, Tuple[str, float]] = {}
+        self._open_incidents: Dict[str, Tuple[str, float]] = {
+            str(inc["service_id"]): (str(inc["incident_id"]), float(inc["opened_ts"]))
+            for inc in self.storage.list_open_incidents()
+        }
+        self._down_nodes_notified: Set[str] = {
+            str(a["node_id"]) for a in self.storage.list_alerts(active_only=True)
+            if a.get("rule") == "node_heartbeat_timeout"
+        }
         self._last_prune_ts = 0.0
         self._stop_event = threading.Event()
         self._eval_thread: Optional[threading.Thread] = None
@@ -218,6 +244,16 @@ class ControlPlane:
         now = now_ts if now_ts is not None else time.time()
         evals = self.slo.evaluate_all(now_ts=now)
         self.last_evaluations = evals
+        firing_nodes = {
+            str(a["node_id"]) for a in self.storage.list_alerts(active_only=True)
+            if a.get("rule") == "node_heartbeat_timeout"
+        }
+        for nid in sorted(firing_nodes - self._down_nodes_notified):
+            self._notify_webhook(f"[NODE DOWN] {nid}: always_on heartbeat timeout")
+        for nid in sorted(self._down_nodes_notified - firing_nodes):
+            self._notify_webhook(f"[NODE RECOVERED] {nid}: heartbeat restored")
+        self._down_nodes_notified = firing_nodes
+
         for ev in evals:
             if ev.status == "firing" and ev.service_id not in self._open_incidents:
                 inc_id = f"inc:{ev.service_id}:{int(now * 1000)}"
@@ -336,13 +372,18 @@ class ControlPlane:
     ) -> Dict[str, Any]:
         """Read-only whitelisted bounded log tail (last 65536 bytes, whitespace-safe)."""
         watches_cfg = {w.watch_id: w for w in self.config.log_watches}
+        local_nid = self.config.local_node_id
         watches_info: List[Dict[str, Any]] = []
         for w in self.config.log_watches:
-            p = Path(w.path)
-            try:
-                ex, sz = p.exists(), (p.stat().st_size / (1024.0 * 1024.0) if p.exists() else 0.0)
-            except OSError:
+            is_remote = bool(local_nid and w.node_id != local_nid)
+            if is_remote:
                 ex, sz = False, 0.0
+            else:
+                p = Path(w.path)
+                try:
+                    ex, sz = p.exists(), (p.stat().st_size / (1024.0 * 1024.0) if p.exists() else 0.0)
+                except OSError:
+                    ex, sz = False, 0.0
             watches_info.append({
                 "watch_id": w.watch_id,
                 "node_id": w.node_id,
@@ -374,8 +415,9 @@ class ControlPlane:
             lim = 100
         lim = max(1, min(500, lim))
 
+        is_remote_watch = bool(local_nid and watch.node_id != local_nid)
         p = Path(watch.path)
-        exists = p.exists()
+        exists = False if is_remote_watch else p.exists()
         size_bytes = 0
         try:
             if exists:
@@ -449,15 +491,20 @@ class ControlPlane:
         }
 
     def _notify_webhook(self, text: str) -> None:
-        if not self.config.webhook_url:
+        url = self.config.webhook_url
+        if not url:
             return
-        try:
-            payload = build_webhook_payload(self.config.webhook_url, text)
-            req = urllib.request.Request(self.config.webhook_url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=2.0):
+
+        def _send() -> None:
+            try:
+                payload = build_webhook_payload(url, text)
+                req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=2.0):
+                    pass
+            except Exception:
                 pass
-        except Exception:
-            pass
+
+        threading.Thread(target=_send, daemon=True, name="webhook-dispatch").start()
 
     def start_http(self, host: Optional[str] = None, port: Optional[int] = None, eval_interval_sec: float = 5.0) -> ThreadingHTTPServer:
         cp = self
@@ -476,6 +523,16 @@ class ControlPlane:
             def _json(self, code: int, data: Any) -> None:
                 self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
+            def _check_auth(self) -> bool:
+                tok = _resolve_api_token(cp.config)
+                if not tok:
+                    return True
+                hdr = self.headers.get("Authorization", "")
+                if hdr.startswith("Bearer ") and hmac.compare_digest(hdr[7:], tok):
+                    return True
+                self._json(401, {"error": "unauthorized"})
+                return False
+
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
                 if parsed.path == "/":
@@ -483,9 +540,14 @@ class ControlPlane:
                         self._send(200, _STATIC_INDEX.read_bytes(), "text/html; charset=utf-8")
                     else:
                         self._json(200, {"status": "ok", "service": "sentinel-lite"})
-                elif parsed.path == "/health":
+                    return
+                if parsed.path == "/health":
                     self._json(200, {"status": "ok", "service": "sentinel-lite"})
-                elif parsed.path == "/api/status":
+                    return
+                if parsed.path.startswith("/api/") or parsed.path == "/metrics":
+                    if not self._check_auth():
+                        return
+                if parsed.path == "/api/status":
                     self._json(200, cp.status_snapshot())
                 elif parsed.path == "/api/alerts":
                     self._json(200, {"alerts": cp.storage.list_alerts(active_only=parse_qs(parsed.query).get("active", ["0"])[0] == "1")})
@@ -513,8 +575,19 @@ class ControlPlane:
                     self._json(404, {"error": "not_found"})
 
             def do_POST(self) -> None:
+                p = urlparse(self.path).path
+                if p.startswith("/api/"):
+                    if not self._check_auth():
+                        return
                 try:
                     n = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._json(400, {"error": "invalid_content_length"})
+                    return
+                if n > _MAX_POST_BODY_BYTES:
+                    self._json(413, {"error": "payload_too_large"})
+                    return
+                try:
                     data = json.loads((self.rfile.read(n) if n > 0 else b"{}").decode("utf-8"))
                 except Exception:
                     self._json(400, {"error": "invalid_json"})

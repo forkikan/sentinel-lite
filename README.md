@@ -129,6 +129,7 @@ docker compose up --build
 - **Webhooks**: `webhook_url` automatically formats payloads for **Feishu / Lark** (`open.feishu.cn` / `open.larksuite.com`) and generic Slack-style `{"text": ...}` webhooks.
 - **On-Call Runbook**: See [`docs/RUNBOOK.md`](docs/RUNBOOK.md) for circuit-breaker reset, cascade triage, LogWatch, and SQLite backup SOPs.
 - **Architecture & Design FAQ**: See [`docs/ARCHITECTURE_FAQ.md`](docs/ARCHITECTURE_FAQ.md) (中文) for edge trade-offs, topology suppression, guardrailed remediation, and resilience validation deep-dives.
+- **Domain Glossary & ADRs**: See [`GLOSSARY.md`](GLOSSARY.md) and [`docs/adr/`](docs/adr/) for canonical domain terms (`Remediation Level` vs `Observability Profile`, `Node Status`) and architectural decision records.
 
 ## Verified Chaos Benchmark Results
 

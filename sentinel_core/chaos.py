@@ -58,7 +58,7 @@ def bench_semantic_hang_mttr() -> Dict[str, Any]:
             cfg = SentinelConfig(
                 server_host="127.0.0.1", server_port=cp_port, db_path=str(db_file), agent_flush_interval_sec=1,
                 nodes={"edge-nas": NodeConfig("edge-nas", "always_on", 30)},
-                probes=[ProbeConfig("payment-api", "edge-nas", "http", f"http://127.0.0.1:{t_port}/health", slo_target=0.99, tier=1, restart_cmd=recover_cmd)],
+                probes=[ProbeConfig("payment-api", "edge-nas", "http", f"http://127.0.0.1:{t_port}/health", interval_sec=0.2, slo_target=0.99, tier=1, restart_cmd=recover_cmd)],
                 log_watches=[LogWatchConfig("w-pay", "edge-nas", "payment-api", str(log_file), max_size_mb=5.0, tail_lines=20)],
             )
             st = Storage(cfg.db_path)
