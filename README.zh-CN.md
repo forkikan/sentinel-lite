@@ -129,6 +129,7 @@ docker compose up --build
 - **Webhook 通知**：`webhook_url` 自动识别 **飞书 / Lark**（`open.feishu.cn` / `open.larksuite.com`）与通用 Slack 风格 `{"text": ...}` 载荷格式。
 - **值班手册（Runbook）**：参见 [`docs/RUNBOOK.md`](docs/RUNBOOK.md)，包含熔断器复位、级联故障排查、日志巡检与 SQLite 备份 SOP。
 - **架构设计复盘与 FAQ**：参见 [`docs/ARCHITECTURE_FAQ.md`](docs/ARCHITECTURE_FAQ.md)，详解边缘架构减法、DAG 拓扑降噪、护栏式自愈与并发韧性验证。
+- **领域术语表与架构决策记录（ADR）**：参见 [`GLOSSARY.md`](GLOSSARY.md) 与 [`docs/adr/`](docs/adr/)，明确规范术语（如 `Remediation Level`（自愈等级，配置字段 `tier`）与 `Observability Profile`（可观测性配置档）、`Node Status` 等）及关键架构取舍。
 
 ## 实测混沌基准结果
 
