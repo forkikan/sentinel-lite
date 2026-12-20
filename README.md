@@ -133,7 +133,7 @@ docker compose up --build
 
 ## Verified Chaos Benchmark Results
 
-Verified across both **macOS workstation** (Python 3.9.6 & 3.10.19) and **real ARM64 OpenWrt NAS** (RK3328 aarch64, musl 1.2.5, Python 3.10.7, 987 MB RAM) using `python3 -m unittest discover -s tests -t . -v` (**24/24 passed** including SQLite WAL concurrency, disconnect/reconnect, malformed HTTP, SQLite series downsampling, SVG dashboard, read-only log tail filtering/whitelist/bounded-read/UI, and Feishu webhook resilience tests; CI runs Python 3.9 / 3.10 / 3.12 matrix) and `python3 sentinel.py chaos --json`:
+Verified across both **macOS workstation** (Python 3.9.6 & 3.10.19) and **real ARM64 OpenWrt NAS** (RK3328 aarch64, musl 1.2.5, Python 3.10.7, 987 MB RAM) using `python3 -m unittest discover -s tests -t . -v` (**30/30 passed** including SQLite WAL concurrency, disconnect/reconnect, malformed HTTP, SQLite series downsampling, SVG dashboard, read-only log tail filtering/whitelist/bounded-read/UI, and Feishu webhook resilience tests; CI runs Python 3.9 / 3.10 / 3.12 matrix) and `python3 sentinel.py chaos --json`:
 
 | Benchmark Scenario | macOS Measured Result | ARM64 OpenWrt NAS (987 MB RAM) Measured Result | Status |
 |---|---|---|---|

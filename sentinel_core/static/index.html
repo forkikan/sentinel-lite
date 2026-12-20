@@ -67,6 +67,7 @@
   <div class="meta">
     <span id="updated">Loading...</span>
     <a href="/metrics" target="_blank" style="color:var(--accent);text-decoration:none;">/metrics</a>
+    <button id="btn-token" onclick="promptToken()">Token</button>
     <button onclick="refreshAll();loadLogs()">Refresh</button>
   </div>
 </header>
@@ -152,20 +153,38 @@
 <script>
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmtTs = ts => ts ? new Date(ts * 1000).toLocaleString() : "-";
+const TOKEN_KEY = "sentinel_api_token";
+function apiFetch(url, opts){
+  const o = Object.assign({}, opts || {});
+  const headers = Object.assign({}, o.headers || {});
+  const tok = sessionStorage.getItem(TOKEN_KEY) || "";
+  if (tok) headers["Authorization"] = "Bearer " + tok;
+  o.headers = headers;
+  return fetch(url, o);
+}
+function promptToken(){
+  const cur = sessionStorage.getItem(TOKEN_KEY) || "";
+  const val = window.prompt("API Bearer token (leave empty to clear):", cur);
+  if (val === null) return;
+  if (val.trim()) sessionStorage.setItem(TOKEN_KEY, val.trim());
+  else sessionStorage.removeItem(TOKEN_KEY);
+  refreshAll();
+  loadLogs();
+}
 function badge(status){
   const s = String(status || "unknown").toLowerCase();
   const cls = (s==="online"||s==="healthy"||s==="closed"||s==="succeeded"||s==="resolved") ? "b-ok"
     : (s==="suppressed"||s==="half_open"||s==="awaiting_human"||s==="cooldown_skip") ? "b-warn"
-    : (s==="firing"||s==="open"||s==="offline"||s==="failed") ? "b-bad" : "b-muted";
+    : (s==="firing"||s==="open"||s==="down"||s==="offline"||s==="failed") ? "b-bad" : "b-muted";
   return `<span class="badge ${cls}">${esc(status)}</span>`;
 }
 function closeModal(){ document.getElementById("modal").classList.remove("open"); }
 async function resetBreaker(svc){
-  await fetch("/api/breaker/reset",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({service_id:svc})});
+  await apiFetch("/api/breaker/reset",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({service_id:svc})});
   refreshAll();
 }
 async function viewRca(svc){
-  const r = await fetch("/api/rca/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({service_id:svc})});
+  const r = await apiFetch("/api/rca/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({service_id:svc})});
   const d = await r.json();
   document.getElementById("modal-title").textContent = "Incident RCA: " + svc;
   document.getElementById("modal-body").textContent = d.rca_markdown || "(empty)";
@@ -238,10 +257,10 @@ async function refreshAll(){
   const banner = document.getElementById("banner");
   try {
     const [stR, alR, inR, trR] = await Promise.all([
-      fetch("/api/status"),
-      fetch("/api/alerts?active=1"),
-      fetch("/api/incidents"),
-      fetch(`/api/metrics/series?window=${trendWindow}`)
+      apiFetch("/api/status"),
+      apiFetch("/api/alerts?active=1"),
+      apiFetch("/api/incidents"),
+      apiFetch(`/api/metrics/series?window=${trendWindow}`)
     ]);
     if (!stR.ok) throw new Error("HTTP " + stR.status);
     const st = await stR.json();
@@ -302,7 +321,7 @@ async function loadLogs(){
   if (q) params.set("q", q);
   params.set("limit", "200");
   try {
-    const r = await fetch("/api/logs/tail?" + params.toString());
+    const r = await apiFetch("/api/logs/tail?" + params.toString());
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     const watches = d.watches || [];

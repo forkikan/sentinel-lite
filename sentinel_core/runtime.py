@@ -12,6 +12,7 @@ import platform
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -167,8 +168,11 @@ class SentinelAgent:
 
         def _loop() -> None:
             while not self._stop_event.is_set():
-                self.collect_once()
-                self.flush_once()
+                try:
+                    self.collect_once()
+                    self.flush_once()
+                except Exception as exc:
+                    print(f"[sentinel-agent] loop error: {exc}", file=sys.stderr)
                 self._stop_event.wait(step)
 
         self._thread = threading.Thread(target=_loop, daemon=True, name=f"agent-{self.node_id}")
@@ -613,7 +617,10 @@ class ControlPlane:
 
         def _loop() -> None:
             while not self._stop_event.is_set():
-                self.run_evaluation_cycle()
+                try:
+                    self.run_evaluation_cycle()
+                except Exception as exc:
+                    print(f"[sentinel-cp] eval loop error: {exc}", file=sys.stderr)
                 self._stop_event.wait(eval_interval_sec)
 
         self._eval_thread = threading.Thread(target=_loop, daemon=True, name="slo-eval")

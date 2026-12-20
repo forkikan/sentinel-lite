@@ -710,6 +710,42 @@ class TestResilienceAndConcurrency(unittest.TestCase):
             cp.stop_http()
             cp.storage.close()
 
+    def test_cmd_timeout_and_background_loop_resilience_and_ui_fixes(self) -> None:
+        """_default_cmd_runner catches TimeoutExpired/OSError; background loops survive errors; UI maps down & token."""
+        import subprocess
+        from unittest import mock
+
+        with mock.patch("sentinel_core.engine.subprocess.run", side_effect=subprocess.TimeoutExpired("cmd", 30)):
+            self.assertEqual(Remediator._default_cmd_runner("sleep 99", None), -1)
+        with mock.patch("sentinel_core.engine.subprocess.run", side_effect=OSError("enoent")):
+            self.assertEqual(Remediator._default_cmd_runner("missing", None), -1)
+
+        cfg = SentinelConfig(db_path=":memory:", nodes={"n1": NodeConfig("n1")})
+        ag = SentinelAgent(cfg, "n1")
+        calls = {"n": 0}
+
+        def _flaky_collect(*_a, **_kw) -> int:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient collect boom")
+            return 0
+
+        ag.collect_once = _flaky_collect  # type: ignore[method-assign]
+        ag.flush_once = lambda *_a, **_kw: True  # type: ignore[method-assign]
+        ag.start_background(interval_sec=0.02)
+        try:
+            deadline = time.time() + 1.0
+            while calls["n"] < 2 and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertGreaterEqual(calls["n"], 2)
+        finally:
+            ag.stop()
+
+        html = (Path(__file__).resolve().parent.parent / "sentinel_core" / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('s==="down"', html)
+        self.assertIn("sentinel_api_token", html)
+        self.assertIn("Authorization", html)
+
 
 if __name__ == "__main__":
     unittest.main()

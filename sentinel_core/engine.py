@@ -328,7 +328,10 @@ class Remediator:
 
     @staticmethod
     def _default_cmd_runner(cmd: str, workdir: Optional[str]) -> int:
-        return subprocess.run(cmd, shell=True, cwd=workdir or None, capture_output=True, text=True, timeout=30).returncode
+        try:
+            return subprocess.run(cmd, shell=True, cwd=workdir or None, capture_output=True, text=True, timeout=30).returncode
+        except (subprocess.TimeoutExpired, OSError):
+            return -1
 
 
 def _fmt_ts(ts: float) -> str:

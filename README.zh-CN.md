@@ -133,7 +133,7 @@ docker compose up --build
 
 ## 实测混沌基准结果
 
-已在 **macOS 工作站**（Python 3.9.6 & 3.10.19）与 **真实 ARM64 OpenWrt NAS**（RK3328 aarch64，musl 1.2.5，Python 3.10.7，987 MB RAM）双环境完成验证：`python3 -m unittest discover -s tests -t . -v`（**24/24 全部通过**，覆盖 SQLite WAL 并发、断连重连、畸形 HTTP、SQLite 时序降采样、SVG 趋势看板、只读日志尾部过滤/白名单/有界读取/前端校验与飞书 Webhook 韧性测试；GitHub Actions CI 跑 Python 3.9 / 3.10 / 3.12 矩阵）及 `python3 sentinel.py chaos --json`：
+已在 **macOS 工作站**（Python 3.9.6 & 3.10.19）与 **真实 ARM64 OpenWrt NAS**（RK3328 aarch64，musl 1.2.5，Python 3.10.7，987 MB RAM）双环境完成验证：`python3 -m unittest discover -s tests -t . -v`（**30/30 全部通过**，覆盖 SQLite WAL 并发、断连重连、畸形 HTTP、SQLite 时序降采样、SVG 趋势看板、只读日志尾部过滤/白名单/有界读取/前端校验与飞书 Webhook 韧性测试；GitHub Actions CI 跑 Python 3.9 / 3.10 / 3.12 矩阵）及 `python3 sentinel.py chaos --json`：
 
 | 基准测试场景 | macOS 实测结果 | ARM64 OpenWrt NAS (987 MB RAM) 实测结果 | 状态 |
 |---|---|---|---|
