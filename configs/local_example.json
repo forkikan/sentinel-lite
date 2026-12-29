@@ -1,5 +1,5 @@
 {
-  "_comment": "Template for read-only non-intrusive monitoring of edge NAS bridge and paper-bot web layer. Copy to configs/local.json (gitignored) and replace placeholders. NEVER write to paper.db or touch strategy processes.",
+  "_comment": "Template for read-only non-intrusive monitoring of an edge NAS bridge and local web service. Copy to configs/local.json (gitignored) and replace placeholders. NEVER write to external application databases or touch target business processes.",
   "server_host": "127.0.0.1",
   "server_port": 8799,
   "db_path": ".sentinel_state/local_sentinel.db",
@@ -22,7 +22,7 @@
   ],
   "probes": [
     {
-      "service_id": "wjyun-bridge",
+      "service_id": "edge-bridge",
       "node_id": "edge-nas",
       "kind": "http",
       "target": "http://<NAS_LAN_IP>:<BRIDGE_PORT>/health",
@@ -30,27 +30,27 @@
       "timeout_sec": 3.0,
       "slo_target": 0.99,
       "tier": 2,
-      "restart_cmd": "ssh <NAS_HOST> '/etc/init.d/wjyun-bridge restart'  # Tier 2 advisory only"
+      "restart_cmd": "ssh <NAS_HOST> '/etc/init.d/edge-bridge restart'  # Tier 2 advisory only"
     },
     {
-      "service_id": "paper-pool-web",
+      "service_id": "app-web",
       "node_id": "edge-nas",
       "kind": "http",
-      "target": "http://<NAS_LAN_IP>:<POOL_WEB_PORT>/api/pool_pulse",
+      "target": "http://<NAS_LAN_IP>:<APP_WEB_PORT>/health",
       "interval_sec": 15,
       "timeout_sec": 3.0,
-      "depends_on": ["wjyun-bridge"],
+      "depends_on": ["edge-bridge"],
       "slo_target": 0.99,
       "tier": 2,
-      "restart_cmd": "# Read-only Tier 2 advisory: inspect paper-pool-web via host supervisor; never touch strategy/paper.db"
+      "restart_cmd": "# Read-only Tier 2 advisory: inspect app-web via host supervisor; never mutate app.db"
     }
   ],
   "log_watches": [
     {
-      "watch_id": "paper-pool-web-log",
+      "watch_id": "app-web-log",
       "node_id": "edge-nas",
-      "service_id": "paper-pool-web",
-      "path": "/path/to/logs/paper-pool-web.log",
+      "service_id": "app-web",
+      "path": "/path/to/logs/app-web.log",
       "max_size_mb": 20.0,
       "tail_lines": 50,
       "error_patterns": ["ERROR", "CRITICAL", "Traceback"],

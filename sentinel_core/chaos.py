@@ -204,7 +204,7 @@ def bench_anomaly_first_tracing() -> Dict[str, Any]:
     cfg = SentinelConfig(
         db_path=":memory:",
         nodes={"edge-nas": NodeConfig("edge-nas")},
-        probes=[ProbeConfig("paper-bot", "edge-nas", "http", "http://127.0.0.1:18080/health", tier=2)],
+        probes=[ProbeConfig("batch-worker", "edge-nas", "http", "http://127.0.0.1:18080/health", tier=2)],
         trace_slow_threshold_ms=500.0,
         trace_normal_sample_rate=0.05,
         trace_max_spans_per_ingest=500,
@@ -214,7 +214,7 @@ def bench_anomaly_first_tracing() -> Dict[str, Any]:
     try:
         now = time.time()
         tracer = Tracer(
-            service_id="paper-bot",
+            service_id="batch-worker",
             node_id="edge-nas",
             slow_threshold_ms=500.0,
             normal_sample_rate=0.05,
@@ -227,7 +227,7 @@ def bench_anomaly_first_tracing() -> Dict[str, Any]:
                 "trace_id": new_trace_id(),
                 "parent_span_id": "",
                 "node_id": "edge-nas",
-                "service_id": "paper-bot",
+                "service_id": "batch-worker",
                 "name": f"fast_tick_{i}",
                 "kind": "job",
                 "start_ts": now - 10 + i * 0.01,
@@ -246,14 +246,14 @@ def bench_anomaly_first_tracing() -> Dict[str, Any]:
                 "trace_id": tid,
                 "parent_span_id": "",
                 "node_id": "edge-nas",
-                "service_id": "paper-bot",
-                "name": f"fetch_quotes_slow_{i}",
+                "service_id": "batch-worker",
+                "name": f"fetch_data_slow_{i}",
                 "kind": "job",
                 "start_ts": now - 5 + i * 0.1,
                 "duration_ms": 820.0,
                 "status": "ok",
                 "error_msg": "",
-                "attributes": {"phase": "quote_fetch"},
+                "attributes": {"phase": "data_fetch"},
             })
         err_ids: List[str] = []
         for i in range(5):
@@ -264,23 +264,23 @@ def bench_anomaly_first_tracing() -> Dict[str, Any]:
                 "trace_id": tid,
                 "parent_span_id": "",
                 "node_id": "edge-nas",
-                "service_id": "paper-bot",
-                "name": f"ledger_write_err_{i}",
+                "service_id": "batch-worker",
+                "name": f"db_write_err_{i}",
                 "kind": "job",
                 "start_ts": now - 2 + i * 0.1,
                 "duration_ms": 45.0,
                 "status": "error",
                 "error_msg": "sqlite3.OperationalError: database is locked",
-                "attributes": {"phase": "ledger_write"},
+                "attributes": {"phase": "db_write"},
             })
 
         buffered = tracer.drain(200)
         cp.ingest_traces({"spans": buffered, "pre_sampled": True})
-        stored_traces = {t["trace_id"]: t for t in st.list_traces(service_id="paper-bot", limit=200)}
+        stored_traces = {t["trace_id"]: t for t in st.list_traces(service_id="batch-worker", limit=200)}
         slow_kept = sum(1 for tid in slow_ids if tid in stored_traces)
         err_kept = sum(1 for tid in err_ids if tid in stored_traces)
         normal_kept = len(stored_traces) - slow_kept - err_kept
-        rca_md = generate_rca_report(cfg, st, "paper-bot", incident_ts=now, use_llm=False)
+        rca_md = generate_rca_report(cfg, st, "batch-worker", incident_ts=now, use_llm=False)
         rca_attached = "## Slow & Error Traces" in rca_md and err_ids[0] in rca_md
         passed = (
             slow_kept == 10

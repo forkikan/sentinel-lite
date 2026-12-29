@@ -1,7 +1,7 @@
 """Zero-dependency, W3C traceparent-compatible dual-mode Trace SDK with Anomaly-First Sampling.
 
 Supports both:
-- Local batch-job phase spans (e.g., quote fetch -> ledger write -> reconcile)
+- Local batch-job phase spans (e.g., fetch -> transform -> persist)
 - Cross-process HTTP propagation via W3C `traceparent` headers
 
 Can be imported from `sentinel_core.tracing` or copied standalone into any Python 3.8+ edge workload.

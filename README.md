@@ -145,7 +145,7 @@ Verified across both **macOS workstation** (Python 3.9.6 & 3.10.19) and **real A
 
 ## Security & Read-Only Boundary
 
-- `configs/local_example.json` is a sanitized template showing **Tier 2 read-only advisory monitoring** (e.g., `wjyun-bridge` and `paper-pool-web`).
+- `configs/local_example.json` is a sanitized template showing **Tier 2 read-only advisory monitoring** (e.g., `edge-bridge` and `app-web`).
 - Copy to `configs/local.json` (gitignored) before filling real LAN IPs or paths. Never commit secrets, real LAN addresses, or write to external application databases.
 - `/api/logs/tail` only serves `watch_id` entries whitelisted in `config.log_watches`, reads at most the last 64 KB in binary mode, clamps `limit` to `1..500`, and never returns configured filesystem paths.
 

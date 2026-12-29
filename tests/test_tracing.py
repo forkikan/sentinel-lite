@@ -35,13 +35,13 @@ class TestTracingSDKAndControlPlane(unittest.TestCase):
         self.assertIsNone(parse_traceparent(f"00-{tid}-{'0'*16}-01"))
 
     def test_batch_job_nested_spans_and_error_capture(self) -> None:
-        tracer = Tracer("paper-bot", "wjyun", normal_sample_rate=1.0, slow_threshold_ms=500.0)
-        with tracer.start_span("daily_reconcile", kind="job") as root:
-            with tracer.start_span("fetch_quotes", kind="job", attributes={"symbols": 30}) as c1:
+        tracer = Tracer("batch-worker", "edge-nas", normal_sample_rate=1.0, slow_threshold_ms=500.0)
+        with tracer.start_span("daily_sync", kind="job") as root:
+            with tracer.start_span("fetch_records", kind="job", attributes={"items": 30}) as c1:
                 self.assertEqual(c1.trace_id, root.trace_id)
                 self.assertEqual(c1.parent_span_id, root.span_id)
             with self.assertRaises(RuntimeError):
-                with tracer.start_span("write_ledger", kind="job") as c2:
+                with tracer.start_span("write_db", kind="job") as c2:
                     self.assertEqual(c2.trace_id, root.trace_id)
                     self.assertEqual(c2.parent_span_id, root.span_id)
                     raise RuntimeError("disk full")
@@ -49,10 +49,10 @@ class TestTracingSDKAndControlPlane(unittest.TestCase):
         spans = tracer.drain(10)
         self.assertEqual(len(spans), 3)
         by_name = {s["name"]: s for s in spans}
-        self.assertEqual(by_name["fetch_quotes"]["status"], "ok")
-        self.assertEqual(by_name["write_ledger"]["status"], "error")
-        self.assertIn("disk full", by_name["write_ledger"]["error_msg"])
-        self.assertEqual(by_name["daily_reconcile"]["status"], "ok")
+        self.assertEqual(by_name["fetch_records"]["status"], "ok")
+        self.assertEqual(by_name["write_db"]["status"], "error")
+        self.assertIn("disk full", by_name["write_db"]["error_msg"])
+        self.assertEqual(by_name["daily_sync"]["status"], "ok")
 
         # OTLP/JSON export sanity check
         otlp = to_otlp_json(spans)
@@ -61,8 +61,8 @@ class TestTracingSDKAndControlPlane(unittest.TestCase):
         self.assertEqual(len(otlp_spans), 3)
 
     def test_cross_process_http_traceparent_propagation(self) -> None:
-        gw_tracer = Tracer("api-gw", "wjyun", normal_sample_rate=1.0)
-        be_tracer = Tracer("order-svc", "wjyun", normal_sample_rate=1.0)
+        gw_tracer = Tracer("api-gw", "edge-nas", normal_sample_rate=1.0)
+        be_tracer = Tracer("order-svc", "edge-nas", normal_sample_rate=1.0)
 
         with gw_tracer.start_span("GET /orders", kind="server") as gw_span:
             headers = gw_span.inject_headers({"X-Test": "1"})
@@ -111,8 +111,8 @@ class TestTracingSDKAndControlPlane(unittest.TestCase):
     def test_storage_spans_ttl_prune_and_rca_attachment(self) -> None:
         cfg = SentinelConfig(
             db_path=":memory:",
-            nodes={"wjyun": NodeConfig("wjyun")},
-            probes=[ProbeConfig("paper-bot", "wjyun", "http", "http://127.0.0.1:18080/health", tier=2)],
+            nodes={"edge-nas": NodeConfig("edge-nas")},
+            probes=[ProbeConfig("batch-worker", "edge-nas", "http", "http://127.0.0.1:18080/health", tier=2)],
             trace_slow_threshold_ms=500.0,
         )
         st = Storage(":memory:")
@@ -123,23 +123,23 @@ class TestTracingSDKAndControlPlane(unittest.TestCase):
             st.insert_spans([
                 {
                     "span_id": new_span_id(), "trace_id": new_trace_id(), "parent_span_id": "",
-                    "node_id": "wjyun", "service_id": "paper-bot", "name": "expired_span",
+                    "node_id": "edge-nas", "service_id": "batch-worker", "name": "expired_span",
                     "kind": "job", "start_ts": old_ts, "duration_ms": 900.0, "status": "ok",
                 },
                 {
                     "span_id": new_span_id(), "trace_id": tid_err, "parent_span_id": "",
-                    "node_id": "wjyun", "service_id": "paper-bot", "name": "sync_positions",
+                    "node_id": "edge-nas", "service_id": "batch-worker", "name": "sync_records",
                     "kind": "job", "start_ts": now - 5, "duration_ms": 750.0, "status": "error",
                     "error_msg": "upstream timeout",
                 },
             ])
             pruned = st.prune_expired(now_ts=now, retention_days=7)
             self.assertEqual(pruned["pruned_spans"], 1)
-            traces = st.list_traces(service_id="paper-bot")
+            traces = st.list_traces(service_id="batch-worker")
             self.assertEqual(len(traces), 1)
             self.assertEqual(traces[0]["trace_id"], tid_err)
 
-            rca = generate_rca_report(cfg, st, "paper-bot", incident_ts=now, use_llm=False)
+            rca = generate_rca_report(cfg, st, "batch-worker", incident_ts=now, use_llm=False)
             self.assertIn("## Slow & Error Traces", rca)
             self.assertIn(tid_err, rca)
             self.assertIn("upstream timeout", rca)
@@ -153,7 +153,7 @@ class TestTracingSDKAndControlPlane(unittest.TestCase):
             server_port=port,
             db_path=":memory:",
             api_token="secret-trace-tok",
-            nodes={"wjyun": NodeConfig("wjyun")},
+            nodes={"edge-nas": NodeConfig("edge-nas")},
         )
         cp = ControlPlane(cfg, Storage(":memory:"))
         httpd = cp.start_http(eval_interval_sec=60.0)
@@ -173,10 +173,10 @@ class TestTracingSDKAndControlPlane(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 401)
 
             # Flush real trace via Tracer SDK with token
-            tracer = Tracer("paper-bot", "wjyun", endpoint=base, api_token="secret-trace-tok", normal_sample_rate=1.0)
-            with tracer.start_span("reconcile_job", kind="job") as root:
+            tracer = Tracer("batch-worker", "edge-nas", endpoint=base, api_token="secret-trace-tok", normal_sample_rate=1.0)
+            with tracer.start_span("sync_job", kind="job") as root:
                 tid = root.trace_id
-                with tracer.start_span("fetch_quote", kind="job"):
+                with tracer.start_span("fetch_data", kind="job"):
                     pass
             self.assertTrue(tracer.flush())
 
