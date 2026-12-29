@@ -30,6 +30,7 @@ def _resolve_api_token(config: SentinelConfig) -> Optional[str]:
 
 from sentinel_core.engine import EvaluationResult, Remediator, SLOEngine, generate_rca_report
 from sentinel_core.model import LogWatchConfig, ProbeConfig, RingBuffer, SentinelConfig, Storage
+from sentinel_core.tracing import deterministic_sample, is_anomalous_span
 
 
 def collect_host_metrics(node_id: str, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
@@ -235,6 +236,8 @@ class ControlPlane:
             if a.get("rule") == "node_heartbeat_timeout"
         }
         self._last_prune_ts = 0.0
+        self._trace_stats: Dict[str, int] = {"ingested": 0, "dropped": 0, "anomalous": 0}
+        self._trace_stats_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._eval_thread: Optional[threading.Thread] = None
         self._httpd: Optional[ThreadingHTTPServer] = None
@@ -243,6 +246,78 @@ class ControlPlane:
         now = float(payload.get("ts") or time.time())
         self.storage.upsert_node(str(payload["node_id"]), str(payload.get("role", "always_on")), now, status="online")
         return {"metrics_ingested": self.storage.insert_metrics(payload.get("metrics", []))}
+
+    def ingest_traces(self, payload: Dict[str, Any]) -> Dict[str, int]:
+        """Ingest spans with server-side Anomaly-First Sampling guardrail and bounded batch cap."""
+        raw_spans = payload.get("spans")
+        if not isinstance(raw_spans, list):
+            raise ValueError("spans must be a list")
+        pre_sampled = bool(payload.get("pre_sampled", False))
+        slow_ms = float(self.config.trace_slow_threshold_ms)
+        sample_rate = float(self.config.trace_normal_sample_rate)
+        max_batch = max(1, int(self.config.trace_max_spans_per_ingest))
+
+        anomalous_keep: List[Dict[str, Any]] = []
+        normal_keep: List[Dict[str, Any]] = []
+        dropped = 0
+        for sp in raw_spans:
+            if not isinstance(sp, dict) or not sp.get("span_id") or not sp.get("trace_id"):
+                dropped += 1
+                continue
+            if "start_ts" not in sp:
+                sp = dict(sp)
+                sp["start_ts"] = time.time()
+            if is_anomalous_span(sp, slow_ms):
+                anomalous_keep.append(sp)
+            elif pre_sampled or deterministic_sample(str(sp["trace_id"]), sample_rate):
+                normal_keep.append(sp)
+            else:
+                dropped += 1
+
+        # Always prioritize anomalous spans within batch cap; shed normal spans first if over cap.
+        if len(anomalous_keep) >= max_batch:
+            accepted = anomalous_keep[:max_batch]
+            dropped += (len(anomalous_keep) - max_batch) + len(normal_keep)
+            anomalous_count = len(accepted)
+        else:
+            rem = max_batch - len(anomalous_keep)
+            accepted = anomalous_keep + normal_keep[:rem]
+            dropped += max(0, len(normal_keep) - rem)
+            anomalous_count = len(anomalous_keep)
+
+        ingested = self.storage.insert_spans(accepted)
+        with self._trace_stats_lock:
+            self._trace_stats["ingested"] += ingested
+            self._trace_stats["dropped"] += dropped
+            self._trace_stats["anomalous"] += anomalous_count
+        return {"spans_ingested": ingested, "spans_dropped": dropped, "anomalous_ingested": anomalous_count}
+
+    def list_traces_api(
+        self,
+        service_id: Optional[str] = None,
+        status: Optional[str] = None,
+        min_duration_ms: Optional[float] = None,
+        window: str = "24h",
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        win_sec_map = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
+        win = window if window in win_sec_map else "24h"
+        since_ts = time.time() - win_sec_map[win]
+        traces = self.storage.list_traces(
+            service_id=service_id or None,
+            status=status or None,
+            min_duration_ms=min_duration_ms,
+            since_ts=since_ts,
+            limit=limit,
+        )
+        with self._trace_stats_lock:
+            stats = dict(self._trace_stats)
+        return {
+            "window": win,
+            "slow_threshold_ms": self.config.trace_slow_threshold_ms,
+            "stats": stats,
+            "traces": traces,
+        }
 
     def run_evaluation_cycle(self, now_ts: Optional[float] = None) -> Dict[str, Any]:
         now = now_ts if now_ts is not None else time.time()
@@ -291,9 +366,14 @@ class ControlPlane:
             lines.extend([f'sentinel_{m}{{node_id="{_esc(str(r["node_id"]))}",service_id="{_esc(str(r["service_id"]))}"}} {r["value"]}' for r in rows])
         firing = sum(1 for e in self.last_evaluations if e.status == "firing")
         supp = sum(1 for e in self.last_evaluations if e.status == "suppressed")
+        with self._trace_stats_lock:
+            t_stats = dict(self._trace_stats)
         lines.extend([
             "# HELP sentinel_alerts_firing Currently firing alerts", "# TYPE sentinel_alerts_firing gauge", f"sentinel_alerts_firing {firing}",
             "# HELP sentinel_alerts_suppressed Alerts suppressed by topology dependency", "# TYPE sentinel_alerts_suppressed gauge", f"sentinel_alerts_suppressed {supp}",
+            "# HELP sentinel_traces_ingested_total Total trace spans ingested into SQLite", "# TYPE sentinel_traces_ingested_total counter", f"sentinel_traces_ingested_total {t_stats['ingested']}",
+            "# HELP sentinel_traces_dropped_total Total trace spans sampled out or shed", "# TYPE sentinel_traces_dropped_total counter", f"sentinel_traces_dropped_total {t_stats['dropped']}",
+            "# HELP sentinel_traces_anomalous_total Total slow/error trace spans retained", "# TYPE sentinel_traces_anomalous_total counter", f"sentinel_traces_anomalous_total {t_stats['anomalous']}",
             "# HELP sentinel_circuit_breaker_open Circuit breaker state (1=OPEN, 0=CLOSED)", "# TYPE sentinel_circuit_breaker_open gauge",
             *[f'sentinel_circuit_breaker_open{{service_id="{_esc(p.service_id)}"}} {1 if self.remediator.get_breaker(p.service_id).state == "OPEN" else 0}' for p in self.config.probes],
         ])
@@ -573,6 +653,31 @@ class ControlPlane:
                         self._json(200, cp.get_logs_tail(watch_id=wid, query=qstr, level=lvl, limit=lim))
                     except ValueError:
                         self._json(404, {"error": "unknown watch_id"})
+                elif parsed.path == "/api/traces":
+                    qs = parse_qs(parsed.query)
+                    svc = qs.get("service_id", [""])[0] or None
+                    st = qs.get("status", [""])[0] or None
+                    win = qs.get("window", ["24h"])[0]
+                    try:
+                        min_dur = float(qs["min_duration_ms"][0]) if "min_duration_ms" in qs and qs["min_duration_ms"][0] else None
+                    except ValueError:
+                        min_dur = None
+                    try:
+                        lim = int(qs.get("limit", ["50"])[0])
+                    except ValueError:
+                        lim = 50
+                    self._json(200, cp.list_traces_api(service_id=svc, status=st, min_duration_ms=min_dur, window=win, limit=lim))
+                elif parsed.path == "/api/traces/detail":
+                    qs = parse_qs(parsed.query)
+                    tid = (qs.get("trace_id", [""])[0] or "").strip()
+                    if not tid:
+                        self._json(400, {"error": "missing_trace_id"})
+                    else:
+                        spans = cp.storage.get_trace_spans(tid)
+                        if not spans:
+                            self._json(404, {"error": "trace_not_found"})
+                        else:
+                            self._json(200, {"trace_id": tid, "spans": spans})
                 elif parsed.path == "/metrics":
                     self._send(200, cp.render_prometheus_metrics().encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
                 else:
@@ -602,6 +707,14 @@ class ControlPlane:
                         self._json(400, {"error": "missing_node_id"})
                         return
                     self._json(200, cp.ingest(data))
+                elif p == "/api/traces/ingest":
+                    if not isinstance(data, dict) or not isinstance(data.get("spans"), list):
+                        self._json(400, {"error": "missing_spans_list"})
+                        return
+                    try:
+                        self._json(200, cp.ingest_traces(data))
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
                 elif p == "/api/rca/generate":
                     svc = str(data.get("service_id", ""))
                     self._json(200, {"service_id": svc, "rca_markdown": generate_rca_report(cp.config, cp.storage, svc)})

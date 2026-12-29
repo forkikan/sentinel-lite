@@ -59,6 +59,13 @@
   .log-line{padding:1px 4px;border-radius:3px;}
   .log-err{background:rgba(248,81,73,.15);color:#ffb4ae;}
   .log-warn{background:rgba(210,153,34,.15);color:#e3b341;}
+  .trace-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--border);}
+  .trace-controls label{color:var(--muted);font-size:12px;display:flex;align-items:center;gap:6px;}
+  .trace-controls select{background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px;}
+  .waterfall-box{display:none;padding:14px 16px;border-top:1px solid var(--border);background:#0d1117;}
+  .waterfall-box.open{display:block;}
+  .waterfall-hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;}
+  .waterfall-svg svg{width:100%;display:block;}
 </style>
 </head>
 <body>
@@ -122,6 +129,39 @@
       <div class="trend-title">Service Availability (%)</div>
       <div id="chart-avail" class="trend-chart"></div>
     </div>
+  </div>
+</section>
+
+<section id="traces">
+  <h2>Traces (Anomaly-First Waterfall) <span class="mono" style="color:var(--muted)" id="trace-meta">-</span></h2>
+  <div class="trace-controls">
+    <label>status
+      <select id="trace-status" onchange="loadTraces()">
+        <option value="">ALL</option>
+        <option value="error">ERROR</option>
+        <option value="ok">OK</option>
+      </select>
+    </label>
+    <label>window
+      <select id="trace-window" onchange="loadTraces()">
+        <option value="1h">1h</option>
+        <option value="6h">6h</option>
+        <option value="24h" selected>24h</option>
+        <option value="7d">7d</option>
+      </select>
+    </label>
+    <button onclick="loadTraces()">Refresh</button>
+  </div>
+  <div class="table-wrap"><table><thead><tr><th>Trace ID</th><th>Root Operation</th><th>Status</th><th>Duration</th><th>Spans</th><th>Bottleneck</th><th>Actions</th></tr></thead><tbody id="tb-traces"><tr><td colspan="7" class="empty">Loading traces...</td></tr></tbody></table></div>
+  <div id="trace-waterfall" class="waterfall-box">
+    <div class="waterfall-hd">
+      <strong class="mono" id="wf-title">Trace Waterfall</strong>
+      <span>
+        <button id="wf-jump-logs" onclick="jumpTraceToLogs(activeTraceId)">Filter Logs</button>
+        <button onclick="closeWaterfall()">Collapse</button>
+      </span>
+    </div>
+    <div id="wf-svg" class="waterfall-svg"></div>
   </div>
 </section>
 
@@ -356,9 +396,102 @@ async function loadLogs(){
     box.innerHTML = `<div class="empty">Failed to load logs: ${esc(err.message)}</div>`;
   }
 }
+let activeTraceId = "";
+function closeWaterfall(){
+  activeTraceId = "";
+  document.getElementById("trace-waterfall").classList.remove("open");
+}
+function jumpTraceToLogs(tid){
+  if (!tid) return;
+  document.getElementById("log-q").value = tid;
+  document.getElementById("log-level").value = "ALL";
+  loadLogs();
+  const el = document.getElementById("logs");
+  if (el && el.scrollIntoView) el.scrollIntoView({behavior: "smooth"});
+}
+async function viewTraceWaterfall(tid){
+  activeTraceId = tid;
+  const box = document.getElementById("trace-waterfall");
+  const svgEl = document.getElementById("wf-svg");
+  document.getElementById("wf-title").textContent = "Trace Waterfall: " + tid;
+  box.classList.add("open");
+  svgEl.innerHTML = `<div class="empty">Loading spans...</div>`;
+  try {
+    const r = await apiFetch("/api/traces/detail?trace_id=" + encodeURIComponent(tid));
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    const spans = d.spans || [];
+    if (!spans.length){ svgEl.innerHTML = `<div class="empty">No spans found</div>`; return; }
+    const minT = Math.min(...spans.map(s => Number(s.start_ts || 0)));
+    const maxEnd = Math.max(...spans.map(s => Number(s.start_ts || 0) + Number(s.duration_ms || 0) / 1000.0));
+    const totalMs = Math.max(1, (maxEnd - minT) * 1000.0);
+    const depthMap = {};
+    const byId = {};
+    spans.forEach(s => { byId[s.span_id] = s; });
+    const getDepth = sid => {
+      if (depthMap[sid] != null) return depthMap[sid];
+      const sp = byId[sid];
+      if (!sp || !sp.parent_span_id || !byId[sp.parent_span_id]) return (depthMap[sid] = 0);
+      return (depthMap[sid] = Math.min(6, getDepth(sp.parent_span_id) + 1));
+    };
+    const rowH = 26, labelW = 240, barW = 460, W = labelW + barW + 90, H = spans.length * rowH + 26;
+    const rowsSvg = spans.map((s, idx) => {
+      const y = 18 + idx * rowH;
+      const depth = getDepth(s.span_id);
+      const offMs = Math.max(0, (Number(s.start_ts || 0) - minT) * 1000.0);
+      const durMs = Math.max(0.1, Number(s.duration_ms || 0));
+      const x = labelW + (offMs / totalMs) * barW;
+      const w = Math.max(3, (durMs / totalMs) * barW);
+      const isErr = String(s.status || "").toLowerCase() === "error";
+      const fill = isErr ? "#f85149" : (durMs >= 500 ? "#d29922" : "#58a6ff");
+      const lbl = `${"  ".repeat(depth)}${s.service_id}:${s.name}`.slice(0, 34);
+      return `<text x="6" y="${y + 13}" fill="#e6edf3" font-size="11" font-family="ui-monospace,monospace">${esc(lbl)}</text>` +
+        `<rect x="${x.toFixed(1)}" y="${y + 3}" width="${w.toFixed(1)}" height="14" rx="3" fill="${fill}"/>` +
+        `<text x="${(x + w + 5).toFixed(1)}" y="${y + 13}" fill="#8b949e" font-size="10" font-family="ui-monospace,monospace">${durMs.toFixed(1)}ms${isErr ? " [ERR]" : ""}</text>`;
+    }).join("");
+    const errNotes = spans.filter(s => s.error_msg).map(s =>
+      `<div class="log-line log-err mono">${esc(s.service_id)}:${esc(s.name)} — ${esc(s.error_msg)}</div>`
+    ).join("");
+    svgEl.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img">` +
+      `<line x1="${labelW}" y1="12" x2="${labelW}" y2="${H - 4}" stroke="#30363d" stroke-width="1"/>` +
+      `<text x="${labelW}" y="10" fill="#8b949e" font-size="9">0ms</text>` +
+      `<text x="${labelW + barW}" y="10" fill="#8b949e" font-size="9" text-anchor="end">${totalMs.toFixed(1)}ms</text>` +
+      rowsSvg + `</svg>` + (errNotes ? `<div style="margin-top:8px;">${errNotes}</div>` : "");
+  } catch (err) {
+    svgEl.innerHTML = `<div class="empty">Failed to load trace detail: ${esc(err.message)}</div>`;
+  }
+}
+async function loadTraces(){
+  const tb = document.getElementById("tb-traces");
+  const st = document.getElementById("trace-status").value;
+  const win = document.getElementById("trace-window").value;
+  const params = new URLSearchParams({window: win, limit: "30"});
+  if (st) params.set("status", st);
+  try {
+    const r = await apiFetch("/api/traces?" + params.toString());
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    const list = d.traces || [];
+    const stats = d.stats || {};
+    document.getElementById("trace-meta").textContent =
+      `${list.length} traces · slow>=${d.slow_threshold_ms}ms · ingested=${stats.ingested || 0} dropped=${stats.dropped || 0}`;
+    tb.innerHTML = list.length ? list.map(t =>
+      `<tr><td class="mono">${esc(String(t.trace_id).slice(0, 16))}…</td>` +
+      `<td class="mono">${esc(t.root_service)}:${esc(t.root_name)}</td>` +
+      `<td>${badge(t.status === "error" ? "failed" : "healthy")}</td>` +
+      `<td class="mono">${Number(t.duration_ms || 0).toFixed(1)} ms</td>` +
+      `<td class="mono">${esc(t.span_count)}</td>` +
+      `<td class="mono">${esc(t.slowest_span || "-")}</td>` +
+      `<td><button onclick="viewTraceWaterfall('${esc(t.trace_id)}')">Waterfall</button> <button onclick="jumpTraceToLogs('${esc(t.trace_id)}')">Logs</button></td></tr>`
+    ).join("") : `<tr><td colspan="7" class="empty">No traces captured in this window</td></tr>`;
+  } catch (err) {
+    tb.innerHTML = `<tr><td colspan="7" class="empty">Failed to load traces: ${esc(err.message)}</td></tr>`;
+  }
+}
 refreshAll();
+loadTraces();
 loadLogs();
-setInterval(refreshAll, 5000);
+setInterval(() => { refreshAll(); loadTraces(); }, 5000);
 </script>
 </body>
 </html>

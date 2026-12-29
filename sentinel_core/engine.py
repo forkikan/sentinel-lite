@@ -381,7 +381,17 @@ def generate_rca_report(
     log_err = storage.query_metric_details(service_id, "log_tail_errors", w0, w1)
     suppressed = sorted({a["service_id"] for a in storage.list_alerts(False) if a["ts"] >= w0 and a.get("suppressed_by") == service_id})
     rems = [r for r in storage.list_remediations(30) if r["service_id"] == service_id and r["ts"] >= w0]
+    anomalous_traces = storage.query_anomalous_traces(
+        service_id, w0, w1, slow_threshold_ms=config.trace_slow_threshold_ms, limit=5
+    )
     commits = _recent_git_commits(probe.git_repo if probe else None)
+
+    trace_lines = [
+        f"- `trace_id={t['trace_id']}` status=**{t['status']}** duration=`{t['duration_ms']:.1f}ms` "
+        f"spans={t['span_count']} bottleneck=`{t['slowest_span']}`"
+        + (f" error=`{t['error_msg'][:120]}`" if t.get("error_msg") else "")
+        for t in anomalous_traces
+    ] or ["- No slow or error traces captured in window."]
 
     lines = [
         f"# Incident RCA: `{service_id}` (node: `{probe.node_id if probe else 'unknown'}`)", "",
@@ -393,6 +403,8 @@ def generate_rca_report(
         f"- **Peak Probe Latency**: {f'{max(v for _, v in lat_pts):.1f} ms' if lat_pts else 'n/a'}",
         f"- **Peak Host Memory**: {f'{max(v for _, v in mem_pts):.1f}%' if mem_pts else 'n/a'}",
         f"- **Peak Log Size**: {f'{max(v for _, v in log_sz):.2f} MB' if log_sz else 'n/a'}", "",
+        "## Slow & Error Traces",
+        *trace_lines, "",
         "## Recent Log Error Tail",
         *([f"- `{s['detail'][:180]}`" for s in log_err[:5]] or ["- No log error keywords captured in window."]),
         "", "## Remediation Timeline",

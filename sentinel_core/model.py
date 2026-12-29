@@ -70,6 +70,9 @@ class SentinelConfig:
     log_watches: List[LogWatchConfig] = field(default_factory=list)
     local_node_id: Optional[str] = None
     api_token: Optional[str] = None
+    trace_slow_threshold_ms: float = 500.0
+    trace_normal_sample_rate: float = 0.05
+    trace_max_spans_per_ingest: int = 500
 
 
 def _check_dag_acyclic(edges: Dict[str, List[str]], label: str) -> None:
@@ -143,6 +146,9 @@ def load_config(path: Union[str, Path]) -> SentinelConfig:
         raw.get("webhook_url"), raw.get("llm_api_base"),
         str(raw.get("llm_api_key_env", "SENTINEL_LLM_API_KEY")), str(raw.get("llm_model", "gpt-4o-mini")),
         nodes, probes, log_watches, local_node_id=local_node_id, api_token=api_token,
+        trace_slow_threshold_ms=float(raw.get("trace_slow_threshold_ms", 500.0)),
+        trace_normal_sample_rate=float(raw.get("trace_normal_sample_rate", 0.05)),
+        trace_max_spans_per_ingest=int(raw.get("trace_max_spans_per_ingest", 500)),
     )
 
 
@@ -228,6 +234,16 @@ CREATE TABLE IF NOT EXISTS circuit_breakers (
     consecutive_failures INTEGER NOT NULL DEFAULT 0, last_attempt_ts REAL NOT NULL DEFAULT 0.0,
     opened_ts REAL NOT NULL DEFAULT 0.0, total_attempts INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS spans (
+    span_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_span_id TEXT NOT NULL DEFAULT '',
+    node_id TEXT NOT NULL, service_id TEXT NOT NULL, name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'internal', start_ts REAL NOT NULL, duration_ms REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ok', error_msg TEXT NOT NULL DEFAULT '',
+    attributes_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, start_ts);
+CREATE INDEX IF NOT EXISTS idx_spans_svc_ts ON spans(service_id, start_ts);
+CREATE INDEX IF NOT EXISTS idx_spans_ts ON spans(start_ts);
 """
 
 
@@ -400,10 +416,152 @@ class Storage:
             self._conn.execute("DELETE FROM circuit_breakers WHERE service_id=?", (service_id,))
             self._conn.commit()
 
+    def insert_spans(self, spans: List[Dict[str, Any]]) -> int:
+        if not spans:
+            return 0
+        rows = []
+        for sp in spans:
+            attrs = sp.get("attributes")
+            if isinstance(attrs, str):
+                attrs_json = attrs[:1000]
+            else:
+                try:
+                    attrs_json = json.dumps(attrs or {}, ensure_ascii=False)[:1000]
+                except Exception:
+                    attrs_json = "{}"
+            rows.append((
+                str(sp["span_id"]),
+                str(sp["trace_id"]),
+                str(sp.get("parent_span_id", "")),
+                str(sp.get("node_id", "unknown")),
+                str(sp.get("service_id", "unknown")),
+                str(sp.get("name", "span"))[:120],
+                str(sp.get("kind", "internal"))[:32],
+                float(sp["start_ts"]),
+                max(0.0, float(sp.get("duration_ms", 0.0))),
+                str(sp.get("status", "ok"))[:16],
+                str(sp.get("error_msg", ""))[:300],
+                attrs_json,
+            ))
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO spans(span_id,trace_id,parent_span_id,node_id,service_id,name,kind,start_ts,duration_ms,status,error_msg,attributes_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            self._conn.commit()
+        return len(rows)
+
+    def get_trace_spans(self, trace_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM spans WHERE trace_id=? ORDER BY start_ts ASC, rowid ASC",
+                (trace_id,),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["attributes"] = json.loads(d.pop("attributes_json", "{}") or "{}")
+            except Exception:
+                d["attributes"] = {}
+            out.append(d)
+        return out
+
+    def list_traces(
+        self,
+        service_id: Optional[str] = None,
+        status: Optional[str] = None,
+        min_duration_ms: Optional[float] = None,
+        since_ts: Optional[float] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        where_clauses: List[str] = []
+        params: List[Any] = []
+        if since_ts is not None:
+            where_clauses.append("start_ts >= ?")
+            params.append(float(since_ts))
+        where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        sql = f"""
+        SELECT
+            trace_id,
+            MIN(start_ts) AS start_ts,
+            MAX(duration_ms) AS max_span_ms,
+            ROUND(MAX(start_ts + duration_ms / 1000.0) - MIN(start_ts), 6) * 1000.0 AS wall_ms,
+            COUNT(*) AS span_count,
+            SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS error_count
+        FROM spans
+        {where_sql}
+        GROUP BY trace_id
+        ORDER BY start_ts DESC
+        LIMIT 400
+        """
+        with self._lock:
+            agg_rows = self._conn.execute(sql, params).fetchall()
+            results: List[Dict[str, Any]] = []
+            for r in agg_rows:
+                tid = str(r["trace_id"])
+                sp_rows = self._conn.execute(
+                    "SELECT span_id, parent_span_id, node_id, service_id, name, duration_ms, status, error_msg "
+                    "FROM spans WHERE trace_id=? ORDER BY start_ts ASC, rowid ASC",
+                    (tid,),
+                ).fetchall()
+                if not sp_rows:
+                    continue
+                services = sorted({str(s["service_id"]) for s in sp_rows})
+                if service_id and service_id not in services:
+                    continue
+                root = next((s for s in sp_rows if not s["parent_span_id"]), sp_rows[0])
+                total_ms = round(max(float(r["max_span_ms"] or 0.0), float(r["wall_ms"] or 0.0)), 2)
+                err_cnt = int(r["error_count"] or 0)
+                tr_status = "error" if err_cnt > 0 else "ok"
+                if status and status.lower() != "all" and tr_status != status.lower():
+                    continue
+                if min_duration_ms is not None and total_ms < float(min_duration_ms):
+                    continue
+                slowest = max(sp_rows, key=lambda s: float(s["duration_ms"]))
+                err_span = next((s for s in sp_rows if str(s["status"]) == "error"), None)
+                results.append({
+                    "trace_id": tid,
+                    "root_service": str(root["service_id"]),
+                    "root_name": str(root["name"]),
+                    "node_id": str(root["node_id"]),
+                    "services": services,
+                    "start_ts": float(r["start_ts"]),
+                    "duration_ms": total_ms,
+                    "span_count": int(r["span_count"]),
+                    "error_count": err_cnt,
+                    "status": tr_status,
+                    "slowest_span": f"{slowest['service_id']}:{slowest['name']} ({float(slowest['duration_ms']):.1f}ms)",
+                    "error_msg": str(err_span["error_msg"]) if err_span else "",
+                })
+                if len(results) >= lim:
+                    break
+        return results
+
+    def query_anomalous_traces(
+        self,
+        service_id: str,
+        since_ts: float,
+        until_ts: float,
+        slow_threshold_ms: float = 500.0,
+        limit: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Return error or slow traces touching `service_id` in [since_ts, until_ts] for offline RCA."""
+        traces = self.list_traces(service_id=service_id, since_ts=since_ts, limit=100)
+        anomalous = [
+            t for t in traces
+            if t["start_ts"] <= until_ts and (t["status"] == "error" or t["duration_ms"] >= slow_threshold_ms)
+        ]
+        anomalous.sort(key=lambda t: (0 if t["status"] == "error" else 1, -t["duration_ms"]))
+        return anomalous[: max(1, int(limit))]
+
     def prune_expired(self, now_ts: Optional[float] = None, retention_days: int = 7) -> Dict[str, int]:
         cutoff = (now_ts if now_ts is not None else time.time()) - retention_days * 86400
         with self._lock:
             cm = self._conn.execute("DELETE FROM metrics_raw WHERE ts < ?", (cutoff,))
             cr = self._conn.execute("DELETE FROM remediation_events WHERE ts < ?", (cutoff,))
+            cs = self._conn.execute("DELETE FROM spans WHERE start_ts < ?", (cutoff,))
             self._conn.commit()
-            return {"pruned_metrics": cm.rowcount, "pruned_remediations": cr.rowcount}
+            return {"pruned_metrics": cm.rowcount, "pruned_remediations": cr.rowcount, "pruned_spans": cs.rowcount}

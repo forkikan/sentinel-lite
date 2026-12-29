@@ -14,9 +14,10 @@ import time
 from typing import Any, Dict, List
 import urllib.request
 
-from sentinel_core.engine import Remediator
+from sentinel_core.engine import Remediator, generate_rca_report
 from sentinel_core.model import LogWatchConfig, NodeConfig, ProbeConfig, SentinelConfig, Storage
 from sentinel_core.runtime import ControlPlane, SentinelAgent
+from sentinel_core.tracing import Tracer, new_span_id, new_trace_id
 
 
 def _free_port() -> int:
@@ -198,12 +199,117 @@ def bench_circuit_breaker_open() -> Dict[str, Any]:
         st.close()
 
 
+def bench_anomaly_first_tracing() -> Dict[str, Any]:
+    """Scenario 5: Anomaly-First Sampling under burst load -> 100% error/slow retained, bounded buffer, RCA attached."""
+    cfg = SentinelConfig(
+        db_path=":memory:",
+        nodes={"edge-nas": NodeConfig("edge-nas")},
+        probes=[ProbeConfig("paper-bot", "edge-nas", "http", "http://127.0.0.1:18080/health", tier=2)],
+        trace_slow_threshold_ms=500.0,
+        trace_normal_sample_rate=0.05,
+        trace_max_spans_per_ingest=500,
+    )
+    st = Storage(":memory:")
+    cp = ControlPlane(cfg, st)
+    try:
+        now = time.time()
+        tracer = Tracer(
+            service_id="paper-bot",
+            node_id="edge-nas",
+            slow_threshold_ms=500.0,
+            normal_sample_rate=0.05,
+            max_buffer_size=40,
+        )
+        # 200 fast normal spans
+        for i in range(200):
+            tracer.record_span({
+                "span_id": new_span_id(),
+                "trace_id": new_trace_id(),
+                "parent_span_id": "",
+                "node_id": "edge-nas",
+                "service_id": "paper-bot",
+                "name": f"fast_tick_{i}",
+                "kind": "job",
+                "start_ts": now - 10 + i * 0.01,
+                "duration_ms": 12.0,
+                "status": "ok",
+                "error_msg": "",
+                "attributes": {},
+            })
+        # 10 slow spans + 5 error spans
+        slow_ids: List[str] = []
+        for i in range(10):
+            tid = new_trace_id()
+            slow_ids.append(tid)
+            tracer.record_span({
+                "span_id": new_span_id(),
+                "trace_id": tid,
+                "parent_span_id": "",
+                "node_id": "edge-nas",
+                "service_id": "paper-bot",
+                "name": f"fetch_quotes_slow_{i}",
+                "kind": "job",
+                "start_ts": now - 5 + i * 0.1,
+                "duration_ms": 820.0,
+                "status": "ok",
+                "error_msg": "",
+                "attributes": {"phase": "quote_fetch"},
+            })
+        err_ids: List[str] = []
+        for i in range(5):
+            tid = new_trace_id()
+            err_ids.append(tid)
+            tracer.record_span({
+                "span_id": new_span_id(),
+                "trace_id": tid,
+                "parent_span_id": "",
+                "node_id": "edge-nas",
+                "service_id": "paper-bot",
+                "name": f"ledger_write_err_{i}",
+                "kind": "job",
+                "start_ts": now - 2 + i * 0.1,
+                "duration_ms": 45.0,
+                "status": "error",
+                "error_msg": "sqlite3.OperationalError: database is locked",
+                "attributes": {"phase": "ledger_write"},
+            })
+
+        buffered = tracer.drain(200)
+        cp.ingest_traces({"spans": buffered, "pre_sampled": True})
+        stored_traces = {t["trace_id"]: t for t in st.list_traces(service_id="paper-bot", limit=200)}
+        slow_kept = sum(1 for tid in slow_ids if tid in stored_traces)
+        err_kept = sum(1 for tid in err_ids if tid in stored_traces)
+        normal_kept = len(stored_traces) - slow_kept - err_kept
+        rca_md = generate_rca_report(cfg, st, "paper-bot", incident_ts=now, use_llm=False)
+        rca_attached = "## Slow & Error Traces" in rca_md and err_ids[0] in rca_md
+        passed = (
+            slow_kept == 10
+            and err_kept == 5
+            and normal_kept <= 30
+            and len(buffered) <= 40
+            and rca_attached
+        )
+        return {
+            "scenario": "5_anomaly_first_tracing_sampling_and_rca",
+            "passed": passed,
+            "slow_retained": f"{slow_kept}/10",
+            "error_retained": f"{err_kept}/5",
+            "normal_retained_out_of_200": normal_kept,
+            "tracer_sampled_out": tracer.sampled_out_count,
+            "tracer_dropped": tracer.dropped_count,
+            "rca_trace_attached": rca_attached,
+        }
+    finally:
+        st.close()
+
+
 def run_all_benchmarks() -> Dict[str, Any]:
     results: List[Dict[str, Any]] = [
         bench_semantic_hang_mttr(),
         bench_topology_suppression(),
         bench_log_threshold_alert(),
         bench_circuit_breaker_open(),
+        bench_anomaly_first_tracing(),
     ]
     rss_mb = _current_rss_mb()
     return {"all_passed": all(r["passed"] for r in results), "process_rss_mb": rss_mb, "rss_under_40mb": rss_mb < 40.0, "benchmarks": results}
